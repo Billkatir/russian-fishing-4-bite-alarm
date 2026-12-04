@@ -30,6 +30,14 @@ when a new version comes out.
   (Ctrl + / Ctrl −). After casting, don't reel in at all until BITE NOW appears.
 - Needs [Npcap](https://npcap.com) (the app offers to install it on first start).
 
+## How it works
+
+The app only reads. It listens to the game's network traffic on your own PC and looks at the
+game window for the line-clip shield. It never touches the game's files or memory, never plays
+for you, and never sends anything to the game server.
+
+Use at your own risk.
+
 ## Hotkeys
 
 F5 mark the strike moment · F7 fish left · F8 float dipped · F10 overlay · F11 mute
