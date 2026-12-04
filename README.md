@@ -28,6 +28,8 @@ when a new version comes out.
 - Fish name & weight work with every kind of fishing.
 - BITE NOW works with float and bottom fishing only, and only with the line clip on
   (Ctrl + / Ctrl −). After casting, don't reel in at all until BITE NOW appears.
+- Set the game to **Borderless window** (game settings > Video > Mode). In fullscreen the app
+  can't see the game window.
 - Needs [Npcap](https://npcap.com) (the app offers to install it on first start).
 
 ## How it works

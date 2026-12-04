@@ -1653,7 +1653,8 @@ def run_ui():
     for line in ("Fish name & weight: works with every kind of fishing.",
                  "BITE NOW (the moment to strike): float and bottom fishing only, and only with the "
                  "line clip on (Ctrl + / Ctrl −).",
-                 "For BITE NOW to work: after casting, don't reel in at all until BITE NOW appears."):
+                 "For BITE NOW to work: after casting, don't reel in at all until BITE NOW appears.",
+                 "Set the game to Borderless window (game settings > Video > Mode)."):
         tk.Label(info_body, text="•  " + line, bg=PANEL, fg=TEXT, font=(font, 9), justify="left",
                  anchor="w", wraplength=px(470)).pack(anchor="w", fill="x")
 
