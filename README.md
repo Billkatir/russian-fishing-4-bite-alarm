@@ -42,4 +42,4 @@ Use at your own risk.
 
 ## Hotkeys
 
-F5 mark the strike moment · F7 fish left · F8 float dipped · F10 overlay · F11 mute
+F10 overlay · F11 mute
