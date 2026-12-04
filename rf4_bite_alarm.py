@@ -289,419 +289,113 @@ def start_self(*args):
                      creationflags=0x00000008 | 0x00000200)   # DETACHED_PROCESS | NEW_PROCESS_GROUP
 
 
-def seed_data():
-    """First start of the exe: copy the starting tables it carries into DATA_DIR"""
-    import shutil
-    for name in ("species_table.json", "learned_rods.json"):
-        src, dst = os.path.join(RES_DIR, name), os.path.join(DATA_DIR, name)
-        if os.path.exists(src) and not os.path.exists(dst):
-            shutil.copyfile(src, dst)
-
 # The server port is assigned per login (9578 one day, 9437 the next), so the app asks
 # Windows which server rf4_x64.exe is connected to instead of hard-coding it.
 GAME_EXE = "rf4_x64.exe"
-BITE_MIN_SIZE = 600
-BITE_MAX_SIZE = 5000        # bites seen 657-2384B; a 517750B server push is not a fish
-IGNORE_SIZES = {524}
-CAST_REPLY_WINDOW = 1.5
-REPLY_WINDOW = 0.8          # server replies arrive 0.07-0.3 s after my request(s)
-ME_NO_REPLY = {78, 163}     # my msgs the server only ACKs; repeated ones (line updates) are learned
-STREAM_REPLY_WINDOW = 0.3  # a server msg this soon after a repeated msg of mine is its reply
-SERVER_EVENT_SIZES = (95, 112)   # routine server events (97-110B seen), never a reply; real small
-                                 # replies are 140-156B (to my 37B msgs) or 62-84B
-STREAM_WINDOW = 10.0        # a msg size I send 3+ times in 10 s is a stream, not a request
-# My cast msg changes size with the rod (124/126/127/129B seen; line updates 141/142B too),
-# while hook 96B / reel-in 108B / fish gone 93B / rod ready 49B stay the same. So a cast is
-# recognised by sequence, not size: rod ready (49B) -> within 30 s a msg of any size that
-# the server answers with a big spot-data reply (423 / 1276 / 1391B) -> confirmed when my PC
-# then starts its line updates (same size twice within 3 s) -> that msg was the cast, and its
-# size is remembered. Rod pod actions (54/81B) also get big replies but no line updates.
-CAST_SIZE_RANGE = (100, 400)   # casts seen: 124-129B; rod pod actions (54/81B) and 37B are not
-LINE_SIZE_RANGE = (120, 200)   # line updates seen: 141-144B
-CAST_REPLY_MIN = 400
-CAST_AFTER_READY = 30.0
-CAST_CONFIRM_WINDOW = 8.0   # line updates can pause for seconds right after a cast
-RODS_FILE = os.path.join(DATA_DIR, "learned_rods.json")
 # No "strike now" message exists on the network: small server events (85-110B) come once
 # every ~40 s with or without a fish, and F5 strike marks had only routine traffic before
 # them. The strike timing is inside the encrypted bite message, played out by the client.
 # Global hotkeys (work while the game has focus). RF4 already uses F1, F9 (HUD), F12, B...
 MARK_HOTKEY = 0x77          # F8: press in-game when the float actually dips
 OVERLAY_HOTKEY = 0x79       # F10: switch between full window and the small overlay
-LEFT_HOTKEY = 0x76          # F7: fish left (backup if the 93B "fish gone" msg is missed)
+LEFT_HOTKEY = 0x76          # F7: fish left (backup if the "fish left" message is missed)
 MUTE_HOTKEY = 0x7A          # F11: mute on/off
 STRIKE_HOTKEY = 0x74        # F5: "strike now" moment, as I judge it on screen
-# Fight: the server sends a fight tick every 2.0 s (562B / 1272B seen), and after a real
-# landing a catch-data frame (1275-2222B) that is not a tick size. No ticks for
-# FIGHT_SILENCE, or a reel-in with no catch data within CATCH_WAIT = fish lost.
-FIGHT_SILENCE = 5.0
-LINE_OUT_COUNT = 3          # this many line updates within LINE_OUT_WINDOW s while IDLE -> line is out
-LINE_OUT_WINDOW = 5.0
-CATCH_WAIT = 1.5
-CATCH_MIN_SIZE = 900
 CATCH_SHOT_DELAY = 0.3      # s after the catch data: the catch screen (species/weight) is up
 CATCH_SHOT_TRIES = 8        # still fading in: retry ~0.3 s apart
 CATCH_HOLD = 3.0            # max s that Space/Ctrl are held back so the card stays up
-# turn  2,880 
-ME_CAST = 126
-ME_REEL = 108
-ME_HOOK = 96
-ME_ROD_READY = 49
-# My PC sends 93B when the fish lets go: seen 6/6 times a fish left or escaped
-# (incl. 1.8 s / 2.3 s before my "fish left" key presses), never in a landed fight or a quiet wait.
-ME_FISH_GONE = 93
-
 IDLE, IN_WATER, BITE, FIGHT = "IDLE", "IN_WATER", "BITE", "FIGHT"
+FIGHT_QUIET = 15.0          # s with no "fishing load" (sent every ~2 s while fighting) -> lost
 
 
 # --------------------------------------------------------------------------
-# Stream reassembly + frame parsing
+# Fishing states, from the decrypted game messages only (main/sub of each message):
+#   me 14/2 cast            server 14/14 FISH BITE (with the fish)
+#   server 14/15            fish left the bait
+#   me 14/12 fish status    its code (object type 24, first byte): 8 = left without biting,
+#                           1 = fish escaped after the line stayed slack (the game sends it only
+#                           once the fish is gone - slack you take back in time sends nothing),
+#                           2 = came off the hook (both after the strike, = the game's "fish left" chat);
+#                           0/3/5/6/7 = the game's bookkeeping (fish accepted / rejected), ignored
+#   me 14/11 hooked         me 14/8 fishing load, every ~2 s while fighting
+#   me 14/4 fishing end     = landed while fighting (the catch card comes up), else reeled in
+#   me 17/9 rod break / 17/10 line cut while fighting = lost
+# (from the simulator's analysis of the client, docs/analysis-bite-hook-fight-line-break)
 # --------------------------------------------------------------------------
 
-class StreamParser:
-    """Reassembles one TCP direction and splits it into game frames.
-    Frame: [4B len LE][1B type 00=msg 01=ack][2B seq][6B zero][payload],
-    total size = len + 4. A 4-byte zero frame is a PING."""
-
-    MASK = 0xFFFFFFFF
-
-    GAP_TIMEOUT = 0.5       # a packet missing from the capture: skip it after this long
-
-    def __init__(self):
-        self.buf = bytearray()
-        self.next_seq = None
-        self.pending = {}
-        self.gap_since = None
-        self.resync = True        # True when the buffer may start mid-frame (start / after a gap)
-        self.last_msg_seq = None  # game msg counter (bytes 5-6, little endian, +1 per msg)
+FISH_STATUS_ESCAPED = {1: "fish threw the hook while the line was slack", 2: "fish came off the hook"}
 
 
-    def _plausible(self, buf, length):
-        """After a gap, random payload bytes can look like a header (once claiming a 1 MB
-        frame and swallowing 26 s of traffic). Accept only an ACK or the next msg number."""
-        if buf[4] == 1:
-            return length == 9
-        if self.last_msg_seq is None:
-            return length < 20000
-        return 1 <= (int.from_bytes(buf[5:7], "little") - self.last_msg_seq) & 0xFFFF <= 64
-
-    def feed(self, seq, data, t=0.0):
-        if not data:
-            return []
-        if self.next_seq is None:
-            self.next_seq = seq
-        ahead = (seq - self.next_seq) & self.MASK
-        if ahead >= 0x80000000:                       # retransmit / overlap
-            back = (self.next_seq - seq) & self.MASK
-            if back >= len(data):
-                return []
-            data, seq = data[back:], self.next_seq
-        elif ahead > 0:                               # out of order, hold it
-            self.pending[seq] = data
-            if self.gap_since is None:
-                self.gap_since = t
-            # gap not filled in time (packet dropped by the capture): skip past it, else
-            # everything after it is held back and e.g. my hook is seen 40 s late
-            if t - self.gap_since > self.GAP_TIMEOUT or len(self.pending) > 64:
-                first = min(self.pending, key=lambda s: (s - self.next_seq) & self.MASK)
-                self.buf.clear()
-                self.next_seq = first
-                self.gap_since = None
-                self.resync = True
-                return self._drain_pending()
-            return []
-        self.gap_since = None
-        self.buf += data
-        self.next_seq = (seq + len(data)) & self.MASK
-        return self._drain_pending()
-
-    def _drain_pending(self):
-        while self.next_seq in self.pending:
-            d = self.pending.pop(self.next_seq)
-            self.buf += d
-            self.next_seq = (self.next_seq + len(d)) & self.MASK
-        return self._frames()
-
-    def _frames(self):
-        out = []
-        buf = self.buf
-        while len(buf) >= 4:
-            length = struct.unpack_from("<I", buf)[0]
-            if length == 0:
-                if self.resync:
-                    del buf[0]
-                    continue
-                out.append(("ping", 4, bytes(4)))
-                del buf[:4]
-                continue
-            if len(buf) < 13:
-                break
-            if (length > 1_000_000 or buf[4] not in (0, 1) or any(buf[7:13])
-                    or (self.resync and not self._plausible(buf, length))):
-                del buf[0]                            # mid-frame start: scan for a header
-                continue
-            if len(buf) < length + 4:
-                break
-            if buf[4] == 0:
-                self.last_msg_seq = int.from_bytes(buf[5:7], "little")
-            self.resync = False
-            out.append(("ack" if buf[4] == 1 else "msg", length + 4, bytes(buf[:length + 4])))
-            del buf[:length + 4]
-        return out
+def fish_status_code(plain):
+    """The code in a 14/12 message: its status object (type 24) is the last argument"""
+    k = plain.rfind(b"\x01\x18\x00\x00\x00")
+    return plain[k + 5] if 0 <= k and k + 5 < len(plain) else None
 
 
-# --------------------------------------------------------------------------
-# Bite detector (state machine)
-# --------------------------------------------------------------------------
-
-class BiteDetector:
-    def __init__(self, emit, rods_file=None):
-        self.emit = emit          # emit(kind, **data)
+class FishingTracker:
+    def __init__(self, emit):
+        self.emit = emit                    # emit(kind, **data)
         self.state = IDLE
-        self.cast_t = None
-        self.bite_t = None
-        self.fight_tick_t = 0.0
-        self.tick_sizes = {}
-        self.landing_t = None
-        self.reply_due = collections.deque()   # (t, size) of my requests awaiting a reply
-        self.cast_sizes = {ME_CAST}   # grows as new rods are seen
-        self.recent = collections.deque()
-        self.line_sizes = {141}       # my line update sizes (141B; more learned at casts)
-        self.answered = set()         # repeated msg sizes the server answers (265B every ~5 s -> 411/1522B)
-        self.last_stream = None       # (t, size) of my last repeated msg, until a reply shows up
-        self.idle_lines = collections.deque()   # line updates seen while IDLE (line is out after all)
-        self.line_out_t = 0.0         # last "line_out" emitted
-        self.ready_t = None           # last rod ready (49B)
-        self.pending_cast = None      # (t, size, {size: last_t}) waiting for line updates
-        self.rods_file = rods_file
-        if rods_file:
-            import json
-            try:
-                with open(rods_file, encoding="utf-8") as f:
-                    known = json.load(f)
-                # drop anything an older version learned wrongly (54/81B rod pod, 37B event reply)
-                self.cast_sizes |= {s for s in known.get("cast", [])
-                                    if CAST_SIZE_RANGE[0] <= s <= CAST_SIZE_RANGE[1]}
-                self.line_sizes |= {s for s in known.get("line", [])
-                                    if LINE_SIZE_RANGE[0] <= s <= LINE_SIZE_RANGE[1]}
-            except (OSError, ValueError):
-                pass
-
-    def _save_rods(self):
-        if not self.rods_file:
-            return
-        import json
-        try:
-            with open(self.rods_file, "w", encoding="utf-8") as f:
-                json.dump({"cast": sorted(self.cast_sizes), "line": sorted(self.line_sizes)}, f)
-        except OSError:
-            pass
-
-    def _is_stream(self, size, t):
-        """Sent repeatedly over time (like line updates ~1/s), not in one burst."""
-        while self.recent and t - self.recent[0][0] > STREAM_WINDOW:
-            self.recent.popleft()
-        repeats = sum(1 for ts, s in self.recent if s == size and t - ts > 0.3)
-        self.recent.append((t, size))
-        return size in self.line_sizes or (repeats >= 2 and size not in self.answered)
-
-    def _could_be_cast(self, req, due):
-        return (CAST_SIZE_RANGE[0] <= req <= CAST_SIZE_RANGE[1]
-                and req not in self.line_sizes
-                and req not in (ME_HOOK, ME_REEL, ME_FISH_GONE, ME_ROD_READY)
-                and self.ready_t is not None and 0 <= due - self.ready_t <= CAST_AFTER_READY
-                and (self.cast_t is None or self.cast_t < self.ready_t))
-
-    def _cast(self, t):
-        self.cast_t = t
-        self.bite_t = None
-        self.emit("cast", t=t)
-        self._set(IN_WATER, t)
+        self.cast_t = self.bite_t = None
+        self.tick_t = 0.0                   # last sign of the fight going on
+        self.quiet_lost_t = None            # called lost for silence: a late "fishing end" still lands
 
     def _set(self, state, t):
         if state != self.state:
             self.state = state
-            self.idle_lines.clear()
             self.emit("state", state=state, t=t)
 
-    def check_timeout(self, t):
-        if self.pending_cast and t - self.pending_cast[0] > CAST_CONFIRM_WINDOW:
-            self.pending_cast = None              # no line updates followed: not a cast
-        if self.state == FIGHT:
-            if self.landing_t is not None and t - self.landing_t > CATCH_WAIT:
-                self.emit("lost", t=t, why="reeled in, but no catch data came")
+    def on_msg(self, from_server, main, sub, t, plain=b""):
+        key = (main, sub)
+        if from_server:
+            if key == (14, 14) and self.state != FIGHT:
+                self.bite_t = t
+                self._set(BITE, t)
+                self.emit("bite", t=t, wait=t - self.cast_t if self.cast_t else 0.0)
+            elif key == (14, 15):
+                self.fish_left(t)
+            return
+        if key == (14, 2):
+            self.cast_t, self.bite_t, self.quiet_lost_t = t, None, None
+            self.emit("cast", t=t)
+            self._set(IN_WATER, t)
+        elif key == (14, 11) and self.state in (IN_WATER, BITE):
+            self.tick_t = t
+            self.emit("hook", t=t, delay=t - self.bite_t if self.bite_t else None)
+            self._set(FIGHT, t)
+        elif key == (14, 8) and self.state == FIGHT:
+            self.tick_t = t
+        elif key == (14, 12):
+            code = fish_status_code(plain)
+            if self.state == FIGHT and code in FISH_STATUS_ESCAPED:
+                self._lost(t, FISH_STATUS_ESCAPED[code])
+            elif self.state == BITE and (code == 8 or code in FISH_STATUS_ESCAPED):
+                self.fish_left(t)
+        elif key == (14, 4):
+            if self.state == FIGHT or (self.quiet_lost_t and t - self.quiet_lost_t < 60):
+                self.quiet_lost_t = None
+                self.emit("landed", t=t)
                 self._set(IDLE, t)
-            elif self.landing_t is None and t - self.fight_tick_t > FIGHT_SILENCE:
-                self.emit("lost", t=t, why=f"fight ticks stopped for {FIGHT_SILENCE:.0f} s")
+            elif self.state != IDLE:
+                self.emit("log", text="Reeled in", t=t)
                 self._set(IDLE, t)
+        elif key in ((17, 9), (17, 10)) and self.state == FIGHT:
+            self._lost(t, "rod broke" if key == (17, 9) else "line cut")
+
+    def _lost(self, t, why):
+        self.emit("lost", t=t, why=why)
+        self._set(IDLE, t)
 
     def fish_left(self, t):
+        """Server 14/15 / me 14/12 during a bite, or the F7 key"""
         if self.state == BITE:
-            self.emit("left", t=t, since=t - self.bite_t)
+            self.emit("left", t=t, since=t - self.bite_t if self.bite_t else 0.0)
             self._set(IN_WATER, t)
 
-    def arm_manually(self, t):
-        self.cast_t = t - CAST_REPLY_WINDOW
-        self.emit("log", text="Marked bait as already in the water", t=t)
-        self._set(IN_WATER, t)
-
-    def on_frame(self, from_server, kind, size, t):
-        if kind != "msg":
-            return
-        if not from_server:
-            if self.pending_cast:
-                ct, req, seen = self.pending_cast
-                if t - ct <= CAST_CONFIRM_WINDOW:
-                    # a line update followed (a still float may send only one in 8 s): it was a cast
-                    if size == req or size in ME_NO_REPLY or not LINE_SIZE_RANGE[0] <= size <= LINE_SIZE_RANGE[1]:
-                        pass                          # a repeated action / status is not a line update
-                    elif t - ct > 0.3:
-                        self.pending_cast = None
-                        self.cast_sizes.add(req)
-                        self.line_sizes.add(size)
-                        self._save_rods()
-                        self.emit("log", text=f"New rod: cast is {req}B - learned", t=t)
-                        self._cast(ct)
-                    else:
-                        seen.setdefault(size, t)
-                else:
-                    self.pending_cast = None
-            stream = self._is_stream(size, t)
-            # line updates while IDLE: the line is out (float in the water or hanging) although
-            # the rod looks reeled in. Never seen after a landing or a reel-in; after a lost fish
-            # and when the app starts mid-cast it is
-            if size in self.line_sizes and self.state == IDLE:
-                self.idle_lines.append(t)
-                while t - self.idle_lines[0] > LINE_OUT_WINDOW:
-                    self.idle_lines.popleft()
-                if len(self.idle_lines) >= LINE_OUT_COUNT and t - self.line_out_t >= LINE_OUT_WINDOW:
-                    self.line_out_t = t
-                    self.emit("line_out", t=t)
-            if stream and size not in self.line_sizes and size not in ME_NO_REPLY:
-                self.last_stream = (t, size)
-            if size not in ME_NO_REPLY and not stream and size != ME_FISH_GONE:
-                self.reply_due.append((t, size))
-            if size == ME_FISH_GONE and self.state == BITE:
-                self.emit("left", t=t, since=t - self.bite_t)
-                self._set(IN_WATER, t)
-            elif size == ME_FISH_GONE and self.state == FIGHT and self.landing_t is None:
-                self.emit("lost", t=t, why="fish got off the hook")
-                self._set(IDLE, t)
-            elif size in self.cast_sizes and size not in self.line_sizes and self.state != FIGHT:
-                self._cast(t)                         # can't cast with a fish on
-            elif size == ME_HOOK and self.state in (IN_WATER, BITE):
-                delay = t - self.bite_t if self.bite_t else None
-                if self.state == IN_WATER and self.bite_t:
-                    self.emit("log", text=f"Hooked after F7 - fish was still there {delay:.1f} s after bite", t=t)
-                self.emit("hook", t=t, delay=delay)
-                self.fight_tick_t, self.tick_sizes, self.landing_t = t, {}, None
-                self._set(FIGHT, t)
-            elif size == ME_REEL and self.state == FIGHT:
-                if self.landing_t is None:
-                    self.landing_t = t                # landed or lost: decided by catch data
-            elif size == ME_REEL:
-                self.emit("log", text="Reeled in", t=t)
-                self.ready_t = t                      # line fully in = ready to cast (a jig rod sends
-                self.idle_lines.clear()               # only this, no separate rod-ready message)
-                self._set(IDLE, t)
-            elif size == ME_ROD_READY and self.state != FIGHT:
-                self.ready_t = t
-                self.idle_lines.clear()
-                self._set(IDLE, t)
-            return
-
-        if self.state == FIGHT:
-            if self.landing_t is not None and size >= CATCH_MIN_SIZE and self.tick_sizes.get(size, 0) < 2:
-                self.landing_t = None
-                self.emit("landed", t=t, size=size)
-                self._set(IDLE, t)
-            elif size >= 400:
-                self.tick_sizes[size] = self.tick_sizes.get(size, 0) + 1
-                self.fight_tick_t = t
-            return
-
-        # each of my requests gets one reply, which is not a bite (7978B reply to a 32B
-        # request; ~20 x 1160B replies when a menu sent ~20 requests at once)
-        while self.reply_due and t - self.reply_due[0][0] >= REPLY_WINDOW:
-            self.reply_due.popleft()
-        # a routine server event landing between my request and its reply is not the reply:
-        # it used to use up the slot, so the real 1159B reply looked like a bite
-        event = SERVER_EVENT_SIZES[0] <= size <= SERVER_EVENT_SIZES[1]
-        # a msg I repeat (so not queued as a request above) that the server answers right away
-        # is a request after all: from now on its size is queued like any other
-        if self.last_stream and not event and t - self.last_stream[0] <= STREAM_REPLY_WINDOW:
-            self.answered.add(self.last_stream[1])
-            self.last_stream = None
-            if size >= BITE_MIN_SIZE:
-                self.emit("log", text=f"Big server frame {size}B = reply to my repeated msg, ignored", t=t)
-            return
-        if self.reply_due and not event:
-            due, req = self.reply_due.popleft()
-            if size >= CAST_REPLY_MIN and self.cast_t != due and self._could_be_cast(req, due):
-                # maybe a cast from a rod I haven't seen: confirm by the line updates
-                self.pending_cast = (due, req, {})
-            elif size >= BITE_MIN_SIZE:
-                self.emit("log", text=f"Big server frame {size}B = reply to my request, ignored", t=t)
-            return
-
-        if BITE_MIN_SIZE <= size <= BITE_MAX_SIZE and size not in IGNORE_SIZES:
-            if self.state in (IN_WATER, BITE) and t - self.cast_t > CAST_REPLY_WINDOW:
-                self.bite_t = t
-                self.emit("bite", t=t, size=size, wait=t - self.cast_t)
-                self._set(BITE, t)
-            elif self.state != FIGHT:
-                self.emit("log", text=f"Big server frame {size}B ignored (state {self.state})", t=t)
-
-
-class Engine:
-    """Feeds scapy packets through the parsers into the detector."""
-
-    def __init__(self, emit, frame_log=None, game_port=None, rods_file=None):
-        self.detector = BiteDetector(emit, rods_file)
-        self.parsers = {}
-        self.frame_log = frame_log          # frame_log(from_server, kind, size, t, data)
-        self.packet_log = None              # packet_log(pkt)
-        self.game_port = game_port          # None = guess from the first packet (replays)
-        self.last_t = self.last_wall = None # newest packet time / when it was read
-
-    def reset(self):
-        self.parsers.clear()
-
-    def packet(self, pkt):
-        from scapy.layers.inet import IP, TCP
-        if TCP not in pkt or IP not in pkt:
-            return
-        tcp = pkt[TCP]
-        if self.game_port is None:
-            if 80 in (tcp.sport, tcp.dport) or 443 in (tcp.sport, tcp.dport):
-                return
-            self.game_port = min(tcp.sport, tcp.dport)   # server port < my ephemeral port
-        from_server = tcp.sport == self.game_port
-        if not from_server and tcp.dport != self.game_port:
-            return
-        if self.packet_log:
-            self.packet_log(pkt)
-        key = (pkt[IP].src, tcp.sport, pkt[IP].dst, tcp.dport)
-        if tcp.flags & 0x02:                          # SYN: new connection
-            self.parsers.pop(key, None)
-            return
-        # trim Ethernet padding (short packets are padded to 60B and scapy counts it as data)
-        # (big outgoing packets handed to the network card for splitting - "large send
-        # offload" - are captured with IP length 0: then keep the whole payload)
-        ip = pkt[IP]
-        payload = bytes(tcp.payload)
-        if ip.len:
-            payload = payload[:max(ip.len - ip.ihl * 4 - tcp.dataofs * 4, 0)]
-        if not payload:
-            return
-        parser = self.parsers.setdefault(key, StreamParser())
-        t = float(pkt.time)
-        self.last_t, self.last_wall = t, time.time()
-        self.detector.check_timeout(t)
-        for kind, size, data in parser.feed(tcp.seq, payload, t):
-            if self.frame_log:
-                self.frame_log(from_server, kind, size, t, data)
-            self.detector.on_frame(from_server, kind, size, t)
+    def check_timeout(self, now):
+        if self.state == FIGHT and now - self.tick_t > FIGHT_QUIET:
+            self.quiet_lost_t = now
+            self._lost(now, f"the fight went quiet for {FIGHT_QUIET:.0f} s")
 
 
 # --------------------------------------------------------------------------
@@ -711,7 +405,7 @@ class Engine:
 # the server answers a 36 B greeting, then every data frame's payload ([u32 len][u8 type][u64 id])
 # is RC4 with the token as key, one unbroken keystream per direction. So it only works when the
 # capture saw the connection open: start the app before the game. A missed packet breaks the
-# keystream for good (until the next login) - then the bite code guess is used, as before.
+# keystream for good (until the next login) - then the app stops and asks for a restart.
 # --------------------------------------------------------------------------
 
 class RC4:
@@ -867,7 +561,6 @@ class GameDecoder:
                 shared = {"calls": {}}                  # call_id -> name of my request
                 me = self._stream(token, False, 0, shared)
                 self.conns = {srv: self._stream(token, True, self.GREETING, shared), key: me}
-                self.emit("log", text=f"Game data: login seen ({ip.dst}:{tcp.dport}) - reading exact fish")
                 self.emit("live", on=True)
                 me["next"] = (tcp.seq + 6 + n) & 0xFFFFFFFF
                 if data[6 + n:]:                        # frames right behind the login
@@ -967,34 +660,8 @@ class GameDecoder:
 
 
 # --------------------------------------------------------------------------
-# Session logging: sessions/<date_time>/ capture.pcapng + frames.txt + events.csv
+# Session logging: sessions/<date_time>/ messages.txt + events.csv (+ shield.csv)
 # --------------------------------------------------------------------------
-
-ME_NOTES = {78: "routine status", 49: "rod ready / reset", 126: "CAST", 141: "line/bait update",
-            121: "rod move / twitch", 108: "reel in / landed", 96: "HOOK", 163: "fight tick",
-            66: "close catch screen", 37: "small msg (reply to event / rod action)",
-            54: "rod stand?", 93: "FISH GONE (left / got off)", 75: "fight input? (drag/reel)",
-            32: "request? (big reply)"}
-SRV_NOTES = {77: "world tick", 67: "reply: rod ready", 423: "reply: cast accepted", 493: "reply: reel in",
-             167: "reply: HOOK accepted", 114: "reply: HOOK accepted", 562: "fight tick",
-             1272: "fight tick", 524: "world push", 45: "reply: rod action", 683: "reply: reel in (empty)"}
-
-
-def frame_note(from_server, size):
-    if not from_server:
-        return ME_NOTES.get(size, "? unknown")
-    if size in SRV_NOTES:
-        return SRV_NOTES[size]
-    if 85 <= size <= 110:
-        return "server event"
-    if 135 <= size <= 155:
-        return "server event data"
-    if 165 <= size <= 175:
-        return "reply: catch screen closed?"
-    if size >= BITE_MIN_SIZE:
-        return "BIG (bite / catch result?)"
-    return "? unknown"
-
 
 class SessionLog:
     def __init__(self, base_dir):
@@ -1002,20 +669,9 @@ class SessionLog:
         self.dir = os.path.join(LOG_DIR, "sessions", time.strftime("%Y-%m-%d_%H-%M-%S"))
         os.makedirs(self.dir, exist_ok=True)
         self.t0 = time.time()
-        self.frames = open(os.path.join(self.dir, "frames.txt"), "w", encoding="utf-8")
-        self.frames.write("RF4 session log  started " + time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
-        self.frames.write(f"{'clock':<14}{'rel(s)':>9}  {'dir':<7}{'bytes':>6}  {'type':<5}{'seq':<6}"
-                          f"{'note':<42}hex\n")
         self._events_file = open(os.path.join(self.dir, "events.csv"), "w", newline="")
         self.events = csv.writer(self._events_file)
-        self.events.writerow(["clock", "rel_s", "event", "size", "s_since_bite"])
-        self.pcap = None
-        try:
-            from scapy.utils import PcapNgWriter
-            self.pcap = PcapNgWriter(os.path.join(self.dir, "capture.pcapng"))
-        except Exception:
-            pass
-        self.lines = 0
+        self.events.writerow(["clock", "rel_s", "event", "s_since_bite", "text"])
         self._shield_file = None
         self._messages = None
 
@@ -1036,20 +692,6 @@ class SessionLog:
     def clock(t):
         return time.strftime("%H:%M:%S", time.localtime(t)) + f".{int(t % 1 * 1000):03d}"
 
-    def packet(self, pkt):
-        if self.pcap:
-            self.pcap.write(pkt)
-
-    def frame(self, from_server, kind, size, t, data):
-        d = "<- SRV" if from_server else "ME ->"
-        seq = data[5:7].hex() if kind != "ping" else ""
-        note = frame_note(from_server, size) if kind == "msg" else ("receipt" if kind == "ack" else "keepalive")
-        self.frames.write(f"{self.clock(t):<14}{t - self.t0:9.3f}  {d:<7}{size:>6}  {kind.upper():<5}{seq:<6}"
-                          f"{note:<42}{data.hex()}\n")
-        self.lines += 1
-        if self.lines % 20 == 0:
-            self.flush()
-
     def message(self, t, from_server, marker, call_id, main, sub, name, plain):
         """One decrypted game message -> messages.txt (readable text first, then the full hex)"""
         import os
@@ -1065,26 +707,17 @@ class SessionLog:
                              f"{call_id:>7}{len(plain):>8}  {text} | {plain.hex()}\n")
         self._messages.flush()
 
-    def event(self, name, t, size="", bite_t=None, text=""):
-        self.events.writerow([self.clock(t), f"{t - self.t0:.3f}", name, size,
-                              f"{t - bite_t:.2f}" if bite_t else ""])
-        self.frames.write(f"{self.clock(t):<14}{t - self.t0:9.3f}  *** {text or name.upper()} ***\n")
-        self.flush()
-
-    def flush(self):
-        self.frames.flush()
+    def event(self, name, t, bite_t=None, text=""):
+        self.events.writerow([self.clock(t), f"{t - self.t0:.3f}", name,
+                              f"{t - bite_t:.2f}" if bite_t else "", text])
         self._events_file.flush()
 
     def close(self):
-        self.flush()
-        self.frames.close()
         self._events_file.close()
         if self._shield_file:
             self._shield_file.close()
         if self._messages:
             self._messages.close()
-        if self.pcap:
-            self.pcap.close()
 
 
 # --------------------------------------------------------------------------
@@ -1132,6 +765,55 @@ class Alarm:
 
 
 
+RF4_STEAM_APPID = 766570      # Russian Fishing 4 on Steam (steam://rungameid/766570)
+
+
+def game_steam_url(exe):
+    """steam://rungameid/<id> for a game exe in a Steam library (the id from that library's
+    appmanifest_<id>.acf for the game's folder), or None if it isn't a Steam install"""
+    import glob, re
+    low = (exe or "").lower().replace("/", "\\")
+    i = low.find("\\steamapps\\common\\")
+    if i < 0:
+        return None
+    steamapps = exe[:i + len("\\steamapps")]
+    folder = exe[i + len("\\steamapps\\common\\"):].split("\\")[0]
+    for acf in glob.glob(os.path.join(steamapps, "appmanifest_*.acf")):
+        try:
+            with open(acf, encoding="utf-8", errors="replace") as f:
+                m = re.search(r'"installdir"\s+"([^"]+)"', f.read())
+            if m and m.group(1).lower() == folder.lower():
+                return "steam://rungameid/" + re.search(r"appmanifest_(\d+)", acf).group(1)
+        except OSError:
+            pass
+    return f"steam://rungameid/{RF4_STEAM_APPID}"
+
+
+def restart_game(log):
+    """Close RF4 and start it again (through Steam for a Steam copy, else its own exe). This
+    app stays as it is: it's already running, so it sees the new login and reads the fish"""
+    import psutil, subprocess
+    procs = [p for p in psutil.process_iter(["name", "exe"]) if (p.info["name"] or "").lower() == GAME_EXE]
+    exe = next((p.info["exe"] for p in procs if p.info["exe"]), None)
+    if procs:
+        log("Closing Russian Fishing 4…")
+        for p in procs:
+            p.terminate()
+        _, alive = psutil.wait_procs(procs, timeout=15)
+        for p in alive:
+            p.kill()
+        psutil.wait_procs(alive, timeout=10)
+        time.sleep(3)                       # let Steam see it closed, or it won't start it again
+    url = game_steam_url(exe) if exe else f"steam://rungameid/{RF4_STEAM_APPID}"
+    if url:
+        log("Starting Russian Fishing 4 through Steam…")
+        os.startfile(url)
+    else:
+        log("Starting Russian Fishing 4…")
+        subprocess.Popen([exe], cwd=os.path.dirname(exe), close_fds=True,
+                         creationflags=0x00000008 | 0x00000200)
+
+
 def find_game_server():
     """(ip, port) of the game server rf4_x64.exe is connected to, or None if not running."""
     import socket
@@ -1177,16 +859,6 @@ def find_game_server():
 
 
 # --------------------------------------------------------------------------
-# Species table: bite size ("code") -> fish names seen on the catch screen
-# --------------------------------------------------------------------------
-# One table for all maps that remembers every name caught per code: one name -> shown,
-# two names on one code (e.g. the same number meaning another fish on another map) ->
-# "A or B", so a clash is visible instead of a wrong name. Seeded with confirmed catches.
-SPECIES_SEED = {"657": {"Chinese Sleeper": 3}, "802": {"Ruffe": 1}, "1041": {"Bleak": 1},
-                "1278": {"Smallmouth bass": 1}, "1355": {"Bream": 3}, "1594": {"Common Roach": 8},
-                "2304": {"Crucian Carp": 1}, "2384": {"Gibel Carp": 1}}
-
-
 FISH_BADGES = {"valuable", "trophy", "unique", "rare", "new record", "keep", "release"}
 
 
@@ -1199,78 +871,6 @@ def valid_fish_name(name):
     badge_part = any(b.startswith(low) for b in FISH_BADGES)
     return (len(name) >= 3 and not re.search(r"\d", name) and not badge_part
             and re.fullmatch(r"[A-Za-z][A-Za-z' \-]*", name) is not None)
-
-
-class SpeciesTable:
-    """The file is the truth: it's re-read whenever it changes on disk, so a hand fix
-    takes effect at once and is never overwritten by what this app had in memory."""
-
-    def __init__(self, path):
-        self.path = path
-        self.mtime = None
-        self.codes = {}
-        if not self._load():
-            self.codes = {k: dict(v) for k, v in SPECIES_SEED.items()}
-            self.save()
-
-    def _load(self):
-        import json
-        try:
-            mtime = os.path.getmtime(self.path)
-            if mtime == self.mtime:
-                return True
-            with open(self.path, encoding="utf-8") as f:
-                codes = json.load(f)
-        except Exception:
-            return False
-        # drop anything that isn't a fish name (bad reads from older versions)
-        self.codes = {c: {n: k for n, k in names.items() if valid_fish_name(n)}
-                      for c, names in codes.items()}
-        self.codes = {c: names for c, names in self.codes.items() if names}
-        self.mtime = mtime
-        if self.codes != codes:
-            self.save()
-        return True
-
-    def save(self):
-        import json
-        try:
-            with open(self.path, "w", encoding="utf-8") as f:
-                json.dump(self.codes, f, indent=1, sort_keys=True)
-            self.mtime = os.path.getmtime(self.path)
-        except Exception:
-            pass
-
-    def known_names(self):
-        return sorted({n for names in self.codes.values() for n in names})
-
-    def name_for(self, code, here=None):
-        """Name shown on a bite: exact code only (a code 1 byte off can be another fish).
-        here = the current lake's fish: names from other lakes are dropped (kept if none fit)."""
-        self._load()
-        names = self.codes.get(str(code))
-        if names and here:
-            here = {n.lower() for n in here}
-            names = {n: k for n, k in names.items() if n.lower() in here} or names
-        if names:
-            return " or ".join(sorted(names, key=names.get, reverse=True))
-        return None
-
-    def add(self, code, name):
-        """Returns (name, new_code, clash), or None when the read isn't a fish name."""
-        import difflib
-        if not valid_fish_name(name):
-            return None
-        self._load()
-        name = name.strip()
-        match = difflib.get_close_matches(name, self.known_names(), n=1, cutoff=0.75)
-        name = match[0] if match else name          # "Common Ro ch" (confetti) -> "Common Roach"
-        names = self.codes.setdefault(str(code), {})
-        new_code = not names
-        clash = bool(names) and name not in names
-        names[name] = names.get(name, 0) + 1
-        self.save()
-        return name, new_code, clash
 
 
 def read_catch_screen(path):
@@ -1805,7 +1405,7 @@ def run_ui():
     BG, PANEL, BORDER = "#0f1419", "#182028", "#253140"
     TEXT, MUTED = "#e6edf3", "#8b98a5"
     STATE_STYLE = {
-        IDLE:     ("WAITING",       "Cast to arm the alarm",  "#1d2630", "#8b98a5"),
+        IDLE:     ("WAITING",       "",                       "#1d2630", "#8b98a5"),
         IN_WATER: ("BAIT IN WATER", "",                       "#12304a", "#58a6ff"),
         BITE:     ("FISH!",         "",                       "#5c1a1a", "#ff6b6b"),
         FIGHT:    ("FIGHTING",      "",                       "#163a26", "#3fb950"),
@@ -1862,43 +1462,29 @@ def run_ui():
     root.minsize(px(460), min(px(680), main_h))
 
     events = queue.Queue()
-    engine = Engine(lambda kind, **d: events.put((kind, d, False)), rods_file=RODS_FILE)
+    tracker = FishingTracker(lambda kind, **d: events.put((kind, d, False)))
     keys = KeyBlocker()
     shield = ShieldWatcher(lambda t: events.put(("shield_gone", {"t": t}, True)),
                            lambda t, info: events.put(("shield_read", dict(info, t=t), True)),
                            lambda t, c: events.put(("log", {"text": f"Clean shield noted ({c})", "t": t}, True)))
     alarm = Alarm()
-    sniffer = {"obj": None}
     ui = {"state": IDLE, "since": time.time(), "casts": 0, "bites": 0, "flash": False,
-          "bite_t": None, "lost_until": 0.0, "marked_until": 0.0,
+          "bite_t": None, "marked_until": 0.0,
           "unfocused_ticks": 0, "shown_at": 0.0,
-          "bite_size": None, "hook_t": None, "capturing": False, "bite_name": None,
+          "hook_t": None, "capturing": False, "bite_name": None, "catches": 0,
           "caught": None,                         # {"weight", "name"} of the last catch, until the next one
           "strike_t": None,
           "shield_look": None,                    # last shield look logged this bite
-          "srv_msg_t": 0.0, "my_side": False,    # game data: last server msg (wall clock), my side decoding
-          "fish_left_t": 0.0}
+          "srv_msg_t": 0.0, "my_side": False}    # game data: last server msg (wall clock), my side decoding
 
     import os, json
     base_dir = DATA_DIR                           # everything the app writes (see RES_DIR)
     log_state = {"session": None}
-    species = SpeciesTable(os.path.join(base_dir, "species_table.json"))
 
-    def record(event, t, size="", text=""):
+    def record(event, t, text=""):
         s = log_state["session"]
         if s:
-            s.event(event, t, size, ui["bite_t"], text)
-
-    def log_frame(from_server, kind, size, t, data):
-        if log_state["session"]:
-            log_state["session"].frame(from_server, kind, size, t, data)
-
-    def log_packet(pkt):
-        if log_state["session"]:
-            log_state["session"].packet(pkt)
-
-    engine.frame_log = log_frame
-    engine.packet_log = log_packet
+            s.event(event, t, ui["bite_t"], text)
 
     font = "Segoe UI"
 
@@ -1951,7 +1537,7 @@ def run_ui():
     stats.pack(fill="x", padx=18, pady=4)
     stat_vals = {}
     for i, (key, label) in enumerate((("casts", "Casts"), ("bites", "Bites"),
-                                      ("size", "Last bite frame"), ("react", "Bite → hook"))):
+                                      ("catches", "Caught"), ("react", "Bite → hook"))):
         box = tk.Frame(stats, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
         box.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 6, 0))
         stats.columnconfigure(i, weight=1)
@@ -2066,7 +1652,8 @@ def run_ui():
     tk.Label(info_body, text="PLEASE READ", bg=PANEL, fg="#e3b341", font=(font, 9, "bold")).pack(anchor="w")
     for line in ("Fish name & weight: works with every kind of fishing.",
                  "BITE NOW (the moment to strike): float and bottom fishing only, and only with the "
-                 "line clip on (Ctrl + / Ctrl −)."):
+                 "line clip on (Ctrl + / Ctrl −).",
+                 "For BITE NOW to work: after casting, don't reel in at all until BITE NOW appears."):
         tk.Label(info_body, text="•  " + line, bg=PANEL, fg=TEXT, font=(font, 9), justify="left",
                  anchor="w", wraplength=px(470)).pack(anchor="w", fill="x")
 
@@ -2238,7 +1825,7 @@ def run_ui():
                 folder = os.path.join(s.dir, "catches")
                 os.makedirs(folder, exist_ok=True)
                 name = (time.strftime("%H%M%S", time.localtime(info["t"]))
-                        + f"_bite{info['bite']}_catch{info['catch']}"
+                        + f"_{(info.get('fish') or {}).get('key', 'fish').replace('.', '')}"
                         + (f"_fight{info['fight']:.1f}s" if info["fight"] else "") + ".png")
                 path = os.path.join(folder, name)
                 hwnd = find_game_window()
@@ -2248,20 +1835,19 @@ def run_ui():
                     write(f"Catch screenshot: {name}")
                     record("catch_screenshot", time.time(), text=name)
 
-                def read(code=info["bite"], path=path):       # OCR off the UI thread
+                def read(path=path):                          # OCR off the UI thread
                     try:
                         fish, weight = read_catch_screen(path)
                         if not fish and attempt < CATCH_SHOT_TRIES:
                             os.remove(path)                    # card not up yet: try again
                             events.put(("catch_retry", {"info": info, "attempt": attempt + 1}, True))
                             return
-                        events.put(("species", {"code": code, "name": fish, "weight": weight,
+                        events.put(("species", {"name": fish, "weight": weight,
                                                 "fish": info.get("fish")}, True))
                     except Exception as e:
                         events.put(("log", {"text": f"Could not read the fish name: {e}"}, True))
 
-                if info["bite"]:
-                    threading.Thread(target=read, daemon=True).start()
+                threading.Thread(target=read, daemon=True).start()
 
             except Exception as e:
                 write(f"Catch screenshot failed: {e}", "err")
@@ -2316,7 +1902,7 @@ def run_ui():
         timer = f"{elapsed:.1f} s" if st == BITE else f"{elapsed:.0f} s" if st in (IN_WATER, FIGHT) else ""
         gf = ui.get("bite_fish") if st in (BITE, FIGHT) else None    # the game's data for this bite
         fish, colour = {IDLE: "WAITING", IN_WATER: "IN THE WATER", BITE: "FISH!", FIGHT: "FISH ON"}[st], state_lbl.cget("fg")
-        sub = f"cast {timer} ago" if st == IN_WATER else "cast to arm the alarm" if st == IDLE else timer
+        sub = f"cast {timer} ago" if st == IN_WATER else "" if st == IDLE else timer
         if gf:                                      # exact: name in its grade's colour, grams + size below
             fish = fish_name(gf["key"], guess=False) or fish_name(gf["key"]) or gf["key"]
             colour = GRADE_COLOUR.get(gf["grade"], TEXT)
@@ -2325,10 +1911,8 @@ def run_ui():
             if gf:
                 sub = f"{fish}  ·  {sub}"
             fish, colour = "BITE NOW!", state_lbl.cget("fg")
-        if st in (IDLE, IN_WATER) and now < ui["lost_until"]:
-            fish, colour = "FISH LOST", "#d2a8ff"
-        if now - ui["fish_left_t"] < 3.0:           # the server said the fish left (14/15)
-            fish, colour = "GOT AWAY", "#d2a8ff"
+        if st in (IDLE, IN_WATER) and lost_showing():
+            fish, colour, sub = "FISH LOST", "#d2a8ff", lost_text()
         note = ui.get("recalc_note")
         if ui.get("recalc"):
             fish, colour, sub = "RECALCULATING…", ACCENT, "finding the shield - wait"
@@ -2383,9 +1967,11 @@ def run_ui():
             ui["strike_t"] = None
         if state in (IDLE, IN_WATER):
             ui["bite_t"] = None
-            ui["bite_name"] = ui["bite_size"] = None   # no stale name on the next fight
+            ui["bite_name"] = None                # no stale name on the next fight
         if state == IN_WATER:
             shield.note_base()                    # bait just went in: the shield is whole now
+        if state == IDLE:
+            ui["left_hold"] = False               # reeled in after a fish left: purple ends
 
     def hotkey_handler(name, key):
         def handler(failed=False):
@@ -2395,8 +1981,16 @@ def run_ui():
                 events.put(("mark", {"t": time.time(), "name": name}, True))
         return handler
 
+    def lost_showing():
+        """FISH LOST on screen (purple): a fish lost in the fight until the next cast, a fish
+        that left the bait until you've reeled in (or it comes back / you cast again)"""
+        return ui.get("lost_hold") or ui.get("left_hold")
+
+    def lost_text():
+        return "left the bait · reel in" if ui.get("left_hold") and not ui.get("lost_hold") else "it got away"
+
     def on_lost(d):
-        ui["lost_until"] = time.time() + 5.0
+        ui["lost_hold"] = True                    # shown until the next cast
         write(f"FISH LOST - {d['why']}", "err", d["t"])
         record("fish_lost", d["t"], text=f"FISH LOST - {d['why']}")
         alarm.lost()
@@ -2414,14 +2008,6 @@ def run_ui():
             write(f"Could not list adapters: {e}", "err")
 
     listen = {"want": False, "endpoint": None, "last_check": 0.0}
-
-    def stop_sniffer():
-        if sniffer["obj"]:
-            try:
-                sniffer["obj"].stop()
-            except Exception:
-                pass
-            sniffer["obj"] = None
 
     # second capture, on from the start: all TCP but web, so it sees the game's login
     # (the first packet of a new connection, before the capture above can find the server)
@@ -2485,14 +2071,26 @@ def run_ui():
             anchor="w", padx=px(24), pady=(px(20), px(6)))
         tk.Label(win, text=why, bg=BG, fg=TEXT, font=(font, 10), wraplength=px(360), justify="left").pack(
             anchor="w", padx=px(24))
-        tk.Label(win, text="Alarm app must be running before RF4 starts:\n\n"
-                           "1.  Close Russian Fishing 4\n"
-                           "2.  Click Restart below\n"
-                           "3.  Start the game again",
+        tk.Label(win, text="Alarm app must be running before RF4 starts.\n\n"
+                           "Click below: Russian Fishing 4 closes and starts again by itself\n"
+                           "(through Steam). Keep this app open.",
                  bg=BG, fg=TEXT, font=(font, 10), justify="left").pack(anchor="w", padx=px(24), pady=(px(12), 0))
         tk.Label(win, text="Until then you get no alarm.", bg=BG, fg=MUTED, font=(font, 9)).pack(
             anchor="w", padx=px(24), pady=(px(10), 0))
-        b = button(win, "Restart", restart_app, accent=True)
+
+        def go():
+            b.configure(text="Restarting the game…", state="disabled")
+            write("Restarting Russian Fishing 4…", "cast")
+            log = lambda text: events.put(("log", {"text": text}, True))
+
+            def work():
+                try:
+                    restart_game(log)
+                except Exception as e:
+                    log(f"Could not restart the game: {e}")
+                events.put(("close_hint", {}, True))
+            threading.Thread(target=work, daemon=True).start()
+        b = button(win, "Restart the game", go, accent=True)
         b.configure(padx=px(40), pady=px(10), font=(font, 12, "bold"))
         b.pack(pady=(px(16), px(22)))
         win.update_idletasks()
@@ -2515,38 +2113,15 @@ def run_ui():
             listen["was_running"] = bool(ep)
         elif ep != listen["endpoint"]:            # RF4 closed / restarted with the app open: this
             listen["was_running"] = False         # login is seen, so wait for it as normal
-        if ep == listen["endpoint"] and (sniffer["obj"] or not ep):
+            ui["data_lost"] = False
+        if ep == listen["endpoint"]:
             return
-        stop_sniffer()
         listen["endpoint"], listen["found_t"] = ep, time.time()
         if not ep:
             conn.configure(text="● Waiting for RF4…", fg="#d29922")
             write("RF4 not connected - waiting for the game")
             return
         ip, port = ep
-        try:
-            from scapy.all import AsyncSniffer, conf
-            iface = None
-            if not iface_var.get().startswith("Auto"):
-                for i in conf.ifaces.values():
-                    if (i.description or i.name) == iface_var.get():
-                        iface = i
-            engine.reset()
-            engine.game_port = port
-            if ip.startswith("127.") and getattr(conf, "loopback_name", None):
-                iface = conf.loopback_name        # local test server: traffic never reaches the card
-            s = AsyncSniffer(filter=f"tcp and host {ip} and port {port}", store=False, iface=iface,
-                            prn=lambda p: events.put(("packet", {"pkt": p}, True)))
-            s.start()
-            time.sleep(0.3)
-            if getattr(s, "exception", None):
-                raise s.exception
-            sniffer["obj"] = s
-        except Exception as e:
-            listen["endpoint"] = None
-            write(f"Could not start capture: {e}", "err")
-            write("Make sure Npcap is installed; try running as administrator.", "err")
-            return
         conn.configure(text=f"● Listening {ip}:{port}", fg="#3fb950")
         write(f"Found RF4 server {ip}:{port} - listening")
 
@@ -2574,30 +2149,12 @@ def run_ui():
         conn.configure(text="● Waiting for RF4…", fg="#d29922")   # until the game's server is found
         follow_game_server()
 
-    def replay_dialog():
-        paths = filedialog.askopenfilenames(title="Pick capture(s)", filetypes=[("Captures", "*.pcapng *.pcap")])
-        if not paths:
-            return
-
-        def work():
-            from scapy.utils import PcapNgReader, PcapReader
-            for path in paths:
-                events.put(("log", {"text": f"Replay: {path.split('/')[-1]}"}, True))
-                rep = Engine(lambda kind, **d: events.put(("replay", {"kind": kind, **d}, True)))
-                reader = PcapNgReader if path.lower().endswith("ng") else PcapReader
-                with reader(path) as r:
-                    for pkt in r:
-                        rep.packet(pkt)
-            events.put(("log", {"text": "Replay finished"}, True))
-        threading.Thread(target=work, daemon=True).start()
-
     def on_bite(d):
         ui["bites"] += 1
-        ui["bite_t"], ui["bite_size"], ui["hook_t"] = d["t"], d["size"], None
+        ui["bite_t"], ui["hook_t"] = d["t"], None
         ui["since"] = d["t"]                                   # restart timer if a new fish replaces one
-        record("bite", d["t"], d["size"])
+        record("bite", d["t"])
         stat_vals["bites"].configure(text=str(ui["bites"]))
-        stat_vals["size"].configure(text=f"{d['size']}B")
         # the game's data for this bite is the same message, read by the other capture: it may
         # come just before this (used now) or just after (on_game_fish names it then)
         g = ui.get("game_fish")
@@ -2633,9 +2190,7 @@ def run_ui():
         try:
             for _ in range(500):
                 kind, d, internal = events.get_nowait()
-                if kind == "packet":
-                    engine.packet(d["pkt"])
-                elif kind == "overlay":
+                if kind == "overlay":
                     toggle_overlay()
                 elif kind == "quit":                  # app updated: the new one is starting
                     on_close()
@@ -2648,9 +2203,7 @@ def run_ui():
                         log_state["session"].message(**d)
                     if d["from_server"]:
                         ui["srv_msg_t"] = time.time()     # data health on the overlay
-                        if (d["main"], d["sub"]) == (14, 15):
-                            ui["fish_left_t"] = time.time()
-                            write("Fish left (game data)", "err", d["t"])
+                    tracker.on_msg(d["from_server"], d["main"], d["sub"], d["t"], d["plain"])
                 elif kind == "live":
                     ui["game_live"] = ui["my_side"] = d["on"]
                     ui["srv_msg_t"] = time.time()
@@ -2671,24 +2224,6 @@ def run_ui():
                     alarm.muted = mute_var.get()
                     alarm.stop()
                     write("Muted" if alarm.muted else "Sound on")
-                elif kind == "replay":
-                    k = d.pop("kind")
-                    t = d.get("t")
-                    if k == "bite":
-                        write(f"  FISH {d['size']}B, {d['wait']:.1f} s after cast", "bite", t)
-                    elif k == "landed":
-                        write(f"  landed (catch data {d['size']}B)", "hook", t)
-                    elif k == "lost":
-                        write(f"  FISH LOST - {d['why']}", "err", t)
-                    elif k == "left":
-                        write(f"  fish left ({d['since']:.1f} s after bite)", "muted", t)
-                    elif k == "cast":
-                        write("  cast", "cast", t)
-                    elif k == "hook":
-                        extra = f" ({d['delay']:.1f} s after bite)" if d.get("delay") else ""
-                        write(f"  hook{extra}", "hook", t)
-                    elif k == "log":
-                        write(f"  {d['text']}", "muted", t)
                 elif kind == "state":
                     apply_state(d["state"], d["t"])
                 elif kind == "cast":
@@ -2696,8 +2231,10 @@ def run_ui():
                     ui["casts"] += 1
                     stat_vals["casts"].configure(text=str(ui["casts"]))
                     write("Cast - alarm armed", "cast", d["t"])
+                    ui["lost_hold"] = ui["left_hold"] = False   # a new cast clears FISH LOST
                     record("cast", d["t"])
                 elif kind == "bite":
+                    ui["left_hold"] = False               # another fish took the bait
                     on_bite(d)
                 elif kind == "mark":
                     t = d["t"]
@@ -2711,7 +2248,7 @@ def run_ui():
                     write(label + (f" ({', '.join(parts)})" if parts else ""), "cast", t)
                     record(d["name"], t, text=label)
                     if d["name"] == "mark_fish_left":
-                        engine.detector.fish_left(t)
+                        tracker.fish_left(t)
                 elif kind == "shield_read":
                     if log_state["session"]:
                         log_state["session"].shield(d["t"], ui["bite_t"], d)
@@ -2727,6 +2264,10 @@ def run_ui():
                         since = d["t"] - ui["bite_t"] if ui["bite_t"] else 0
                         write(f"BITE NOW - shield gone {since:.1f} s after the fish came", "bite", d["t"])
                         record("shield_gone", d["t"])
+                elif kind == "close_hint":            # game restarted: the pop-up may come back if
+                    ui["hint_shown"] = False          # the data still doesn't work after it
+                    if ui.get("hint_win") and ui["hint_win"].winfo_exists():
+                        ui["hint_win"].destroy()
                 elif kind == "recalc_done":
                     ui["recalc"] = False
                     recalc_btn.configure(text="Recalculate shield")
@@ -2755,23 +2296,19 @@ def run_ui():
                         d["weight"] = f"{gf['weight']} g" if gf["weight"] < 1000 else f"{gf['weight'] / 1000:.3f} kg"
                     if d["weight"]:                   # shown on the overlay until the next fish
                         ui["caught"] = {"weight": d["weight"], "name": d["name"] or ""}
-                    if not d["name"]:
-                        write(f"Could not read the fish name for code {d['code']}B", "err")
-                    elif not (added := species.add(d["code"], d["name"])):
-                        write(f"Read \"{d['name']}\" for code {d['code']}B - not a fish name, not saved", "err")
+                    if d["name"]:
+                        write(f"Caught: {d['name']} {d['weight']}", "hook")
+                        record("caught", time.time(), text=f"{d['name']} {d['weight']}")
                     else:
-                        fish, new_code, clash = added
-                        note = (" - new code learned" if new_code else
-                                " - CLASH: this code had another fish before" if clash else "")
-                        write(f"Caught: {fish} {d['weight']} (code {d['code']}B){note}", "hook")
-                        record("species", time.time(), d["code"], text=f"{fish} {d['weight']}")
+                        write("Could not read the fish name off the catch card", "err")
                 elif kind == "landed":
-                    write(f"Landed (catch data {d['size']}B)", "hook", d["t"])
-                    record("landed", d["t"], d["size"])
-                    info = {"t": d["t"], "bite": ui["bite_size"], "catch": d["size"],
-                            "fight": d["t"] - ui["hook_t"] if ui["hook_t"] else None,
+                    write("Landed", "hook", d["t"])
+                    record("landed", d["t"])
+                    ui["catches"] += 1
+                    stat_vals["catches"].configure(text=str(ui["catches"]))
+                    info = {"t": d["t"], "fight": d["t"] - ui["hook_t"] if ui["hook_t"] else None,
                             "fish": ui.get("bite_fish")}
-                    if info["bite"] and game_in_front():
+                    if game_in_front():
                         keys.hold(CATCH_HOLD)
                     root.after(int(CATCH_SHOT_DELAY * 1000), lambda i=info: take_catch_shot(i))
                 elif kind == "lost":
@@ -2779,7 +2316,7 @@ def run_ui():
                 elif kind == "left":
                     write(f"Fish left the bait ({d['since']:.1f} s after bite) - still armed", "muted", d["t"])
                     record("fish_left", d["t"])
-                    ui["lost_until"] = time.time() + 5.0   # same purple screen as a lost fish
+                    ui["left_hold"] = True                # purple until you've reeled in
                 elif kind == "hook":
                     if d["delay"] is not None:
                         stat_vals["react"].configure(text=f"{d['delay']:.1f}s")
@@ -2797,19 +2334,17 @@ def run_ui():
     def tick():
         if listen["want"] and time.time() - listen["last_check"] > 2.0:
             follow_game_server()                  # new login = new port: follow it
-        # no packets when stopped: don't call fish lost. Nor while game messages still wait to be
-        # read: the fight ticks may be sitting in the queue
-        # Packets can reach the app seconds late (5 s seen): judge the silence on the packet
-        # clock, else a fight on its first seconds is called lost while its ticks are on the way
-        if sniffer["obj"] and events.empty() and engine.last_t is not None:
-            engine.detector.check_timeout(engine.last_t + time.time() - engine.last_wall)
+        # a fight gone quiet = lost; not while game messages still wait to be read
+        if ui.get("game_live") and events.empty():
+            tracker.check_timeout(time.time())
         elapsed = time.time() - ui["since"]
         st = ui["state"]
-        if st in (IDLE, IN_WATER) and time.time() < ui["lost_until"]:
+        if st in (IDLE, IN_WATER) and lost_showing():
             for w in (card, state_lbl, sub_lbl):
                 w.configure(bg="#3a2350")
             state_lbl.configure(text="FISH LOST", fg="#d2a8ff")
-            sub_lbl.configure(text="It got away")
+            t = lost_text()
+            sub_lbl.configure(text=t[0].upper() + t[1:])
         elif st in (IDLE, IN_WATER) and state_lbl.cget("text") == "FISH LOST":
             apply_state(st, ui["since"])
         elif st == IN_WATER:
@@ -2856,9 +2391,9 @@ def run_ui():
         alarm.stop()
         if log_state["session"]:
             log_state["session"].close()
-        if sniffer["obj"]:
+        if game_data["sniffer"]:
             try:
-                sniffer["obj"].stop()
+                game_data["sniffer"].stop()
             except Exception:
                 pass
         root.destroy()
@@ -2870,7 +2405,7 @@ def run_ui():
         on_close()
 
     root.protocol("WM_DELETE_WINDOW", on_close)
-    write("Ready. Alarm app must be running before RF4 starts. Cast to arm the alarm.")
+    write("Ready. Alarm app must be running before RF4 starts.")
     write("Hotkeys (work in-game): F5 STRIKE NOW mark · F7 fish left · F8 float dipped · F10 overlay · F11 mute")
     global_hotkey(MARK_HOTKEY, hotkey_handler("mark_dip", "F8"))
     global_hotkey(LEFT_HOTKEY, hotkey_handler("mark_fish_left", "F7"))
@@ -2940,37 +2475,35 @@ def run_ui():
 # --------------------------------------------------------------------------
 
 def run_replay(paths):
+    """Captures that start before the game's login: decrypted, and the fishing events printed"""
     from scapy.utils import PcapNgReader, PcapReader
     for path in paths:
         print(f"== {path}")
         start = {}
 
         def emit(kind, **d):
+            if kind in ("state", "msg"):
+                if kind == "msg":
+                    tracker.on_msg(d["from_server"], d["main"], d["sub"], d["t"], d["plain"])
+                return
             t = d.get("t", 0)
             start.setdefault("t", t)
-            rel = t - start["t"]
-            if kind == "bite":
-                print(f"  {rel:8.2f}  *** BITE  {d['size']}B  ({d['wait']:.1f} s after cast)")
-            elif kind == "landed":
-                print(f"  {rel:8.2f}  LANDED (catch data {d['size']}B)")
-            elif kind == "left":
-                print(f"  {rel:8.2f}  fish left ({d['since']:.1f} s after bite)")
-            elif kind == "lost":
-                print(f"  {rel:8.2f}  !!! FISH LOST - {d['why']}")
-            elif kind == "hook":
-                extra = f"  ({d['delay']:.1f} s after bite)" if d.get("delay") else ""
-                print(f"  {rel:8.2f}  hook{extra}")
-            elif kind == "cast":
-                print(f"  {rel:8.2f}  cast")
-            elif kind == "log":
-                print(f"  {rel:8.2f}  {d['text']}")
+            note = {"bite": lambda: f"*** BITE ({d['wait']:.1f} s after cast)",
+                    "fish": lambda: f"    fish {d['key']} {d['weight']} g size {d['grade']}",
+                    "landed": lambda: "LANDED", "left": lambda: f"fish left ({d['since']:.1f} s after bite)",
+                    "lost": lambda: f"!!! FISH LOST - {d['why']}", "cast": lambda: "cast",
+                    "hook": lambda: "hook" + (f"  ({d['delay']:.1f} s after bite)" if d.get("delay") else ""),
+                    "log": lambda: d["text"], "live": lambda: f"game data {'on' if d['on'] else 'OFF'}"}
+            if kind in note:
+                print(f"  {t - start['t']:8.2f}  {note[kind]()}")
 
-        eng = Engine(emit)
+        tracker = FishingTracker(emit)
+        decoder = GameDecoder(emit)
         reader = PcapNgReader if path.lower().endswith("ng") else PcapReader
         with reader(path) as r:
             for pkt in r:
                 start.setdefault("t", float(pkt.time))
-                eng.packet(pkt)
+                decoder.packet(pkt)
 
 
 if __name__ == "__main__":
@@ -3000,6 +2533,4 @@ if __name__ == "__main__":
         with open(os.path.join(LOG_DIR, "selftest.txt"), "w") as f:
             f.write("\n".join(out))
     else:
-        if FROZEN:
-            seed_data()
         run_ui()

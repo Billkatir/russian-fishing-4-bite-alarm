@@ -17,3 +17,5 @@ __pycache__/
 build/
 dist/
 _build_info.py
+species_table.json
+learned_rods.json

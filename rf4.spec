@@ -2,7 +2,7 @@
 from PyInstaller.utils.hooks import collect_submodules
 
 datas = [(f, ".") for f in ("app.ico", "lakes.json", "maps.txt", "Fishing-bell-sound-effect.mp3",
-                            "species_table.json", "learned_rods.json", "shield_tpl.png")]
+                            "shield_tpl.png")]
 hidden = collect_submodules("scapy.layers") + ["winsdk.windows.globalization", "win32com.propsys", "win32com.propsys.pscon", "pythoncom", "pywintypes",
                                                "win32gui", "win32con", "_build_info"]
 
