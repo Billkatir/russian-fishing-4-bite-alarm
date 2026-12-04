@@ -42,7 +42,11 @@ DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", _HERE), "RF4BiteAlarm") i
 os.makedirs(DATA_DIR, exist_ok=True)
 LOG_DIR = os.path.join(DATA_DIR, "logs")    # app.log, sessions, self-test output
 os.makedirs(LOG_DIR, exist_ok=True)
-SELF_CMD = [sys.executable] if FROZEN else [sys.executable, os.path.abspath(__file__)]
+if FROZEN:
+    SELF_CMD = [sys.executable]
+else:                                       # as a .py: pythonw.exe, so no console window opens
+    _pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    SELF_CMD = [_pyw if os.path.exists(_pyw) else sys.executable, os.path.abspath(__file__)]
 if FROZEN:
     # copies this exe starts of itself (overlay on/off, exit watcher, restart, update) are
     # their own app, not a child of this one: without this the exe refuses to start them
@@ -79,7 +83,6 @@ def download_asset(url):
 def update_exe(url, log):
     """Swap the running exe for the new one and start it. Windows lets a running exe be
     renamed, not overwritten: old -> .old (deleted on the next start), new in its place"""
-    import subprocess
     exe = sys.executable
     data = download_asset(url)
     if len(data) < 1_000_000:
@@ -95,8 +98,7 @@ def update_exe(url, log):
         os.rename(exe + ".old", exe)                # put the running one back: never no exe
         raise
     log("App updated - restarting")
-    subprocess.Popen(f'ping -n 3 127.0.0.1 >nul & start "" "{exe}"', shell=True,
-                     creationflags=0x08000000, stdout=-3, stderr=-3)
+    start_self()
 
 
 NPCAP_URL = "https://npcap.com/dist/npcap-1.80.exe"    # fallback if the site can't be read
@@ -279,9 +281,12 @@ def selftest_capture():
         raise RuntimeError("no packets captured")
 
 
-def self_cmd(*args):
-    """Command line that runs this same app (exe or .py) with args, for cmd / shell=True"""
-    return " ".join(f'"{a}"' for a in SELF_CMD + list(args))
+def start_self(*args):
+    """Start a fresh copy of this app (exe or .py) on its own, no console window. It waits
+    for this one to close first (the single-copy check at start retries for 8 s)"""
+    import subprocess
+    subprocess.Popen(SELF_CMD + list(args), close_fds=True, stdin=-3, stdout=-3, stderr=-3,
+                     creationflags=0x00000008 | 0x00000200)   # DETACHED_PROCESS | NEW_PROCESS_GROUP
 
 
 def seed_data():
@@ -857,7 +862,7 @@ class GameDecoder:
                 if data[1]:
                     self.conns.pop(srv, None)
                     self.conns.pop(key, None)
-                    self.emit("log", text="Game data: reconnect - can't follow it (restart the game to get it back)")
+                    self.emit("log", text="Game data: reconnect - can't follow it. Alarm app must be running before RF4 starts")
                     return
                 shared = {"calls": {}}                  # call_id -> name of my request
                 me = self._stream(token, False, 0, shared)
@@ -957,7 +962,7 @@ class GameDecoder:
             self.emit("log", text=f"Game data: my side lost ({why}) - server messages still read")
             self.emit("my_side", on=False)
             return
-        self.emit("log", text=f"Game data lost ({why}) - back to guessing by bite code until the next game login")
+        self.emit("log", text=f"Game data lost ({why}). Alarm app must be running before RF4 starts")
         self.emit("live", on=False)
 
 
@@ -1407,8 +1412,10 @@ try:
         HUD = __import__("json").load(_f)  # "WxH" -> {"shield": box, "minimap": box, ...}
 except (OSError, ValueError):
     HUD = {}
-HUD_TRY = {"t": 0.0, "busy": False}        # last look, so a hidden HUD isn't searched nonstop
+HUD_TRY = {"busy": False, "tried": set()}  # window sizes already searched by themselves: one
+                                           # look each, then it's the user's Recalculate
 HUD_NOTE = [None]                          # the UI sets this to show what was found
+HUD_MISSING = [None]                       # ... and this to ask for Recalculate when it wasn't
 
 
 def _ncc(img, t):
@@ -1510,7 +1517,8 @@ def _client_size(hwnd):
 
 def hud_box(name, hwnd):
     """Box for capture_window: the one found for this window size, else the 1920x1080 default
-    while a search runs in the background (at most every 20 s until the HUD is seen)"""
+    while one search runs in the background. Not found -> no retrying: the user is asked to put
+    the line clip on and press Recalculate"""
     default = {"shield": ShieldWatcher.BOX, "minimap": MINIMAP_BOX}[name]
     if not hwnd:
         return default
@@ -1518,8 +1526,8 @@ def hud_box(name, hwnd):
     found = HUD.get(f"{w}x{h}")
     if found:
         return tuple(found[name])
-    if not HUD_TRY["busy"] and time.time() - HUD_TRY["t"] > 20 and w > 0 and h > 0:
-        HUD_TRY.update(t=time.time(), busy=True)
+    if not HUD_TRY["busy"] and (w, h) not in HUD_TRY["tried"] and w > 0 and h > 0:
+        HUD_TRY["busy"] = True
         threading.Thread(target=_search_hud, args=(hwnd, w, h), daemon=True).start()
     return default
 
@@ -1542,9 +1550,14 @@ def search_hud(hwnd):
 
 def _search_hud(hwnd, w, h):
     try:
+        if ctypes.windll.user32.IsIconic(hwnd):
+            return                                 # minimized: nothing to see, look again later
         found = search_hud(hwnd)
+        HUD_TRY["tried"].add((w, h))
         if found and HUD_NOTE[0]:
             HUD_NOTE[0](f"HUD found for {w}x{h}: interface {found['hud']:.0%}, shield match {found['score']:.2f}")
+        elif not found and HUD_MISSING[0]:
+            HUD_MISSING[0]()
     except Exception:
         pass
     finally:
@@ -2008,11 +2021,54 @@ def run_ui():
             events.put(("recalc_done", {"found": found}, True))
         threading.Thread(target=work, daemon=True).start()
 
+    def shield_prompt():
+        """The shield wasn't found: say how to fix it, with a Recalculate button (no retrying)"""
+        if ui.get("shield_win") and ui["shield_win"].winfo_exists():
+            ui["shield_win"].lift()
+            return
+        win = tk.Toplevel(root)
+        ui["shield_win"] = win
+        win.title("Shield not found")
+        win.configure(bg=BG)
+        win.resizable(False, False)
+        win.attributes("-topmost", True)          # in front once, then like any window
+        win.after(1500, lambda: win.winfo_exists() and win.attributes("-topmost", False))
+        tk.Label(win, text="Line clip shield not found", bg=BG, fg="#e3b341", font=(font, 14, "bold")).pack(
+            anchor="w", padx=px(24), pady=(px(20), px(6)))
+        tk.Label(win, text="BITE NOW needs it to see the moment to strike.", bg=BG, fg=TEXT,
+                 font=(font, 10)).pack(anchor="w", padx=px(24))
+        tk.Label(win, text="1.  In the game, turn the line clip on (Ctrl + / Ctrl −)\n"
+                           "2.  Click Recalculate",
+                 bg=BG, fg=TEXT, font=(font, 10), justify="left").pack(anchor="w", padx=px(24), pady=(px(12), 0))
+
+        def go():
+            win.destroy()
+            recalc_shield()
+        b = button(win, "Recalculate", go, accent=True)
+        b.configure(padx=px(40), pady=px(10), font=(font, 12, "bold"))
+        b.pack(pady=(px(16), px(22)))
+        win.update_idletasks()
+        win.geometry(f"+{root.winfo_screenwidth() // 2 - win.winfo_width() // 2}"
+                     f"+{root.winfo_screenheight() // 2 - win.winfo_height() // 2}")
+
     mute_var = tk.BooleanVar(value=True)          # muted unless it was unmuted last time
     persist(mute_var, "mute")
     alarm.muted = mute_var.get()
     check(ctrl2, "Mute (F11)", mute_var,
           command=lambda: setattr(alarm, "muted", mute_var.get()) or alarm.stop()).pack(side="right")
+
+    # what the user must know: when the shield (BITE NOW) works and when the fish names do
+    info = tk.Frame(root, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
+    info.pack(fill="x", padx=18, pady=(6, 4))
+    tk.Frame(info, width=4, bg="#e3b341").pack(side="left", fill="y")
+    info_body = tk.Frame(info, bg=PANEL)
+    info_body.pack(side="left", fill="both", expand=True, padx=12, pady=8)
+    tk.Label(info_body, text="PLEASE READ", bg=PANEL, fg="#e3b341", font=(font, 9, "bold")).pack(anchor="w")
+    for line in ("Fish name & weight: works with every kind of fishing.",
+                 "BITE NOW (the moment to strike): float and bottom fishing only, and only with the "
+                 "line clip on (Ctrl + / Ctrl −)."):
+        tk.Label(info_body, text="•  " + line, bg=PANEL, fg=TEXT, font=(font, 9), justify="left",
+                 anchor="w", wraplength=px(470)).pack(anchor="w", fill="x")
 
     # lakes.json = each water's fish (russianfishing4.wiki.gg), to name the game's fish
     try:
@@ -2259,9 +2315,8 @@ def run_ui():
         st, elapsed = ui["state"], now - ui["since"]
         timer = f"{elapsed:.1f} s" if st == BITE else f"{elapsed:.0f} s" if st in (IN_WATER, FIGHT) else ""
         gf = ui.get("bite_fish") if st in (BITE, FIGHT) else None    # the game's data for this bite
-        fish, colour, sub = "", state_lbl.cget("fg"), timer
-        if st in (BITE, FIGHT) and ui["bite_size"]:
-            fish = ui["bite_name"] or f"New fish {ui['bite_size']}B"
+        fish, colour = {IDLE: "WAITING", IN_WATER: "IN THE WATER", BITE: "FISH!", FIGHT: "FISH ON"}[st], state_lbl.cget("fg")
+        sub = f"cast {timer} ago" if st == IN_WATER else "cast to arm the alarm" if st == IDLE else timer
         if gf:                                      # exact: name in its grade's colour, grams + size below
             fish = fish_name(gf["key"], guess=False) or fish_name(gf["key"]) or gf["key"]
             colour = GRADE_COLOUR.get(gf["grade"], TEXT)
@@ -2270,12 +2325,8 @@ def run_ui():
             if gf:
                 sub = f"{fish}  ·  {sub}"
             fish, colour = "BITE NOW!", state_lbl.cget("fg")
-        caught = st in (IDLE, IN_WATER) and ui["caught"] and now >= ui["lost_until"]
-        if caught:                                  # last catch's weight, until the next fish
-            fish = ui["caught"]["weight"]
-            colour = "#3fb950"
-            name = ui["caught"]["name"]
-            sub = f"{name}  ·  {timer}" if st == IN_WATER else name
+        if st in (IDLE, IN_WATER) and now < ui["lost_until"]:
+            fish, colour = "FISH LOST", "#d2a8ff"
         if now - ui["fish_left_t"] < 3.0:           # the server said the fish left (14/15)
             fish, colour = "GOT AWAY", "#d2a8ff"
         note = ui.get("recalc_note")
@@ -2283,15 +2334,19 @@ def run_ui():
             fish, colour, sub = "RECALCULATING…", ACCENT, "finding the shield - wait"
         elif note and now < note[2]:                # the result, for a few s
             fish, colour, sub = note[0], note[1], ""
+        no_data = no_game_data()
+        if no_data:                                 # no fish data: only this, never a guess
+            fish, colour, sub = "NO GAME DATA", "#ff6b6b", no_data
         ov_state.configure(text=fish, fg=colour, font=(font, 18 if len(fish) <= 16 else 13, "bold"))
         ov_sub.configure(text=sub)
-        # data health: only shown when something's wrong (quiet / my side lost)
-        text = ""
-        if ui.get("game_live"):
-            quiet = now - ui["srv_msg_t"]
-            if quiet >= 10 or not ui["my_side"]:
-                text = f"● game data  ·  last {quiet:.0f} s" + ("" if ui["my_side"] else "  ·  my side lost")
-        ov_health.configure(text=text, fg="#d29922")
+        # bottom line: a data warning if something's wrong (quiet / my side lost), else the last catch
+        text, fg = "", MUTED
+        quiet = now - ui["srv_msg_t"]
+        if ui.get("game_live") and (quiet >= 10 or not ui["my_side"]):
+            text, fg = f"● game data  ·  last {quiet:.0f} s" + ("" if ui["my_side"] else "  ·  my side lost"), "#d29922"
+        elif ui["caught"] and not no_data:
+            text = f"Last caught:  {ui['caught']['name'] or '?'}  ·  {ui['caught']['weight']}"
+        ov_health.configure(text=text, fg=fg)
         overlay.attributes("-topmost", True)       # stay above the game window
 
     # log
@@ -2313,6 +2368,7 @@ def run_ui():
         log.configure(state="disabled")
 
     HUD_NOTE[0] = lambda text: events.put(("log", {"text": text}, True))   # from the HUD search thread
+    HUD_MISSING[0] = lambda: events.put(("shield_missing", {}, True))
 
     def apply_state(state, t):
         ui["state"], ui["since"] = state, t
@@ -2396,20 +2452,49 @@ def run_ui():
         except Exception as e:
             write(f"Game data capture failed: {e}", "err")
 
+    GAME_DATA_GRACE = 4.0                         # s after the game connects for its login to be seen
+
+    def no_game_data():
+        """Why there's no fish data ("" = fine, or the game isn't connected yet). The app never
+        guesses without it: the overlay says this, and bites get no alarm"""
+        if not listen["endpoint"] or ui.get("game_live"):
+            return ""
+        if ui.get("data_lost"):
+            return "lost mid-game · Alarm app must be running before RF4 starts"
+        if not listen.get("was_running") and time.time() - listen.get("found_t", 0) < GAME_DATA_GRACE:
+            return ""                             # game just connected: its login is on the way
+        return "Alarm app must be running before RF4 starts"
+
     def game_data_hint():
-        """The game was already running when the app started, so its data can't be read:
-        a small pop-up with only a Restart button (once per run)"""
-        if not listen["want"] or not listen["endpoint"] or ui.get("game_live") or ui.get("hint_shown"):
+        """No fish data (the game was already running when the app started, or the data was
+        lost mid-game): a pop-up that says why and what to do, with a Restart button (once per run)"""
+        if not no_game_data() or ui.get("hint_shown"):
             return
         ui["hint_shown"] = True
         win = tk.Toplevel(root)
-        win.title("Restart")
+        ui["hint_win"] = win
+        win.title("Restart needed")
         win.configure(bg=BG)
         win.resizable(False, False)
-        win.attributes("-topmost", True)
+        win.attributes("-topmost", True)          # comes up in front once, then behaves like any
+        win.after(1500, lambda: win.winfo_exists() and win.attributes("-topmost", False))   # window
+        why = ("The connection to the game was lost, so the app can't read the fish any more."
+               if ui.get("data_lost") else
+               "The game was already running when the app started, so the app can't read the fish.")
+        tk.Label(win, text="No fish data", bg=BG, fg="#ff6b6b", font=(font, 14, "bold")).pack(
+            anchor="w", padx=px(24), pady=(px(20), px(6)))
+        tk.Label(win, text=why, bg=BG, fg=TEXT, font=(font, 10), wraplength=px(360), justify="left").pack(
+            anchor="w", padx=px(24))
+        tk.Label(win, text="Alarm app must be running before RF4 starts:\n\n"
+                           "1.  Close Russian Fishing 4\n"
+                           "2.  Click Restart below\n"
+                           "3.  Start the game again",
+                 bg=BG, fg=TEXT, font=(font, 10), justify="left").pack(anchor="w", padx=px(24), pady=(px(12), 0))
+        tk.Label(win, text="Until then you get no alarm.", bg=BG, fg=MUTED, font=(font, 9)).pack(
+            anchor="w", padx=px(24), pady=(px(10), 0))
         b = button(win, "Restart", restart_app, accent=True)
-        b.configure(padx=px(40), pady=px(12), font=(font, 12, "bold"))
-        b.pack(padx=px(30), pady=px(24))
+        b.configure(padx=px(40), pady=px(10), font=(font, 12, "bold"))
+        b.pack(pady=(px(16), px(22)))
         win.update_idletasks()
         win.geometry(f"+{root.winfo_screenwidth() // 2 - win.winfo_width() // 2}"
                      f"+{root.winfo_screenheight() // 2 - win.winfo_height() // 2}")
@@ -2425,10 +2510,15 @@ def run_ui():
         except Exception as e:
             ep = None
             write(f"Could not look up RF4's connection: {e}", "err")
+        if not listen.get("looked"):              # first look: RF4 already connected = its login
+            listen["looked"] = True               # is gone, no fish data this game (no waiting)
+            listen["was_running"] = bool(ep)
+        elif ep != listen["endpoint"]:            # RF4 closed / restarted with the app open: this
+            listen["was_running"] = False         # login is seen, so wait for it as normal
         if ep == listen["endpoint"] and (sniffer["obj"] or not ep):
             return
         stop_sniffer()
-        listen["endpoint"] = ep
+        listen["endpoint"], listen["found_t"] = ep, time.time()
         if not ep:
             conn.configure(text="● Waiting for RF4…", fg="#d29922")
             write("RF4 not connected - waiting for the game")
@@ -2459,7 +2549,6 @@ def run_ui():
             return
         conn.configure(text=f"● Listening {ip}:{port}", fg="#3fb950")
         write(f"Found RF4 server {ip}:{port} - listening")
-        root.after(5000, game_data_hint)
 
     def toggle_pause():
         """Stop: no alarm, no pop-up, no shield watch until Start. Listening goes on underneath:
@@ -2513,13 +2602,13 @@ def run_ui():
         # come just before this (used now) or just after (on_game_fish names it then)
         g = ui.get("game_fish")
         ui["bite_fish"] = g if g and abs(g["t"] - d["t"]) < 1.5 else None
-        if ui["bite_fish"]:
-            ui["bite_name"] = fish_label(ui["bite_fish"])
-        else:
-            ui["bite_name"] = species.name_for(d["size"], lakes.get(lake_now["name"]))
-        what = ui["bite_name"] or f"new fish, code {d['size']}B"
-        write(f"FISH! {what} ({d['size']}B, {d['wait']:.1f} s after cast)", "bite", d["t"])
+        ui["bite_name"] = fish_label(ui["bite_fish"]) if ui["bite_fish"] else None
         ui["strike_t"] = None
+        if no_game_data():                            # no fish data: never a guess, never an alarm
+            write(f"Bite, but no game data - {no_game_data()}", "err", d["t"])
+            return
+        what = ui["bite_name"] or "name coming"
+        write(f"FISH! {what} ({d['wait']:.1f} s after cast)", "bite", d["t"])
         if ui.get("paused"):                          # Stop pressed: logged, nothing else
             return
         alarm.start()
@@ -2565,6 +2654,11 @@ def run_ui():
                 elif kind == "live":
                     ui["game_live"] = ui["my_side"] = d["on"]
                     ui["srv_msg_t"] = time.time()
+                    ui["data_lost"] = not d["on"]
+                    if not d["on"]:                   # lost mid-game: no fish, only the restart info
+                        alarm.stop()
+                        shield.disarm()
+                        game_data_hint()
                 elif kind == "my_side":
                     ui["my_side"] = d["on"]
                 elif kind == "map":
@@ -2641,8 +2735,15 @@ def run_ui():
                         write(f"Shield found: interface {f['hud']:.0%}, match {f['score']:.2f}", "hook")
                         ui["recalc_note"] = ("SHIELD FOUND", "#3fb950", time.time() + 3)
                     else:
-                        write("Shield not found - is the game's HUD showing?", "err")
+                        write("Shield not found - line clip on (Ctrl + / Ctrl −), then Recalculate", "err")
                         ui["recalc_note"] = ("SHIELD NOT FOUND", "#ff6b6b", time.time() + 3)
+                        shield_prompt()
+                    if f and ui.get("shield_win") and ui["shield_win"].winfo_exists():
+                        ui["shield_win"].destroy()
+                elif kind == "shield_missing":
+                    write("Shield not found on the game screen - line clip on (Ctrl + / Ctrl −), "
+                          "then Recalculate", "err")
+                    shield_prompt()
                 elif kind == "catch_retry":
                     root.after(150, lambda d=d: take_catch_shot(d["info"], d["attempt"]))
                 elif kind == "species":
@@ -2714,7 +2815,7 @@ def run_ui():
         elif st == IN_WATER:
             sub_lbl.configure(text=f"Waiting for a fish · {elapsed:.0f} s")
         elif st == BITE:
-            what = ui["bite_name"] or f"New fish ({ui['bite_size']}B)"
+            what = ui["bite_name"] or "Fish on the bait"
             sub_lbl.configure(text=f"{what} · {elapsed:.1f} s")
             ui["flash"] = not ui["flash"]
             bg = "#7a1f1f" if ui["flash"] else STATE_STYLE[BITE][2]
@@ -2729,6 +2830,18 @@ def run_ui():
             sub_lbl.configure(text="STOPPED - no alarm or pop-up · press Start")
         if ui.get("recalc"):
             sub_lbl.configure(text="Recalculating the shield position - wait")
+        no_data = no_game_data()
+        if no_data:                                   # the card says it too, not just the overlay
+            for w in (card, state_lbl, sub_lbl):
+                w.configure(bg="#5c1a1a")
+            state_lbl.configure(text="NO GAME DATA", fg="#ff6b6b")
+            sub_lbl.configure(text=no_data[0].upper() + no_data[1:])
+            ui["card_no_data"] = True
+            game_data_hint()                          # the pop-up too (once per run)
+        elif ui.pop("card_no_data", False):           # data back: the normal card again
+            apply_state(st, ui["since"])
+            if ui.get("hint_win") and ui["hint_win"].winfo_exists():
+                ui["hint_win"].destroy()              # nothing to restart any more
         sync_overlay()
         mirror_overlay()
         if time.time() < ui["marked_until"]:          # visible confirmation of an F5 press
@@ -2751,16 +2864,13 @@ def run_ui():
         root.destroy()
 
     def restart_app():
-        """Close cleanly and start a fresh copy. The new one waits ~1 s so this one is gone
-        first (hotkeys and the capture can only belong to one app at a time)."""
-        import subprocess
-        args = self_cmd(*sys.argv[1:])
-        subprocess.Popen(f'ping -n 2 127.0.0.1 >nul & start "" {args}', shell=True,
-                         creationflags=0x08000000, stdout=-3, stderr=-3)
+        """Close cleanly and start a fresh copy. The new one waits until this one is gone
+        (hotkeys and the capture can only belong to one app at a time)."""
+        start_self(*sys.argv[1:])
         on_close()
 
     root.protocol("WM_DELETE_WINDOW", on_close)
-    write("Ready. Cast to arm the alarm.")
+    write("Ready. Alarm app must be running before RF4 starts. Cast to arm the alarm.")
     write("Hotkeys (work in-game): F5 STRIKE NOW mark · F7 fish left · F8 float dipped · F10 overlay · F11 mute")
     global_hotkey(MARK_HOTKEY, hotkey_handler("mark_dip", "F8"))
     global_hotkey(LEFT_HOTKEY, hotkey_handler("mark_fish_left", "F7"))
