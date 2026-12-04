@@ -1,0 +1,38 @@
+RF4 maps - file number -> internal name -> English name
+(names from the game's own text in rf4_x64_Data\resources.assets,
+ order from rf4_x64_Data\globalgamemanagers; file N = levelN / sharedassetsN)
+
+ #   internal name                    English name
+--   -------------------------------  ---------------------
+ 0   start_scene                      (start screen)
+ 1   login_scene                      (login)
+ 2   loading_scene                    (loading screen)
+ 3   level_ban                        Penalty pond
+ 4   level_000_home                   The Cottage Pond
+ 5   level_001_lake                   Mosquito Lake
+ 6   level_002_kirzah_river           Winding Rivulet
+ 7   level_003_viiveri_lake           Kuori Lake
+ 8   level_004_torfyanoe_ozero        Old Burg Lake
+ 9   level_005_volhov                 Volkhov River
+10   level_006_ladoga                 Ladoga Lake
+11   level_007_grass_lake             Bear Lake
+12   level_008_sura_river             Sura River
+13   level_009_ahtuba                 Akhtuba River
+14   level_010_belaya                 Belaya River
+15   level_013_sev_don                Seversky Donets River
+16   level_014_carp_lake              The Amber Lake
+17   level_015_tunguska               Lower Tunguska River
+18   level_001_lake_house             Mosquito House
+19   level_016_yama                   Yama River
+20   root_scene                       (game core)
+21   level_003_viiveri_lake_house     Kuori house
+22   level_011_ladoga_02              Ladoga archipelago
+23   level_tutorial                   Forest lake (tutorial)
+24   level_012_north_sea              Norwegian Sea
+25   level_012_north_sea_house        Norwegian Sea house
+26   level_018_moskitnoe              Copper lake
+27   level_019_american_pond          Elk Lake
+28   level_019_american_pond_house    Elk Lake house
+
+Confirmed live: on Mosquito Lake the game had sharedassets5 open (2026-11-28).
+Files 0, 3, 4 were also open then - check after travelling whether they always are.

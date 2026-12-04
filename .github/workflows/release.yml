@@ -1,0 +1,37 @@
+# Builds RF4BiteAlarm.exe and publishes it as release v<run number>. The app checks the
+# latest release on start and updates itself when the number is higher than its own.
+# Run it from the Actions tab (Release > Run workflow).
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller==6.11.1
+
+      - name: Build
+        shell: bash
+        run: |
+          echo "APP_VERSION = ${{ github.run_number }}" > _build_info.py
+          pyinstaller rf4.spec
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}" dist/RF4BiteAlarm.exe --title "v${{ github.run_number }}" --notes "Build ${{ github.run_number }}"
