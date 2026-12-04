@@ -1411,32 +1411,50 @@ HUD_TRY = {"t": 0.0, "busy": False}        # last look, so a hidden HUD isn't se
 HUD_NOTE = [None]                          # the UI sets this to show what was found
 
 
-def find_shield_icon(im):
+def _ncc(img, t):
+    """Normalized cross-correlation of template t (zero mean) at every spot of img -> map of
+    scores (-1..1). FFT for the products, running sums for each window's spread: fast and
+    small enough for a whole frame (a sliding-window copy of it would be ~1 GB)"""
+    import numpy as np
+    h, w = t.shape
+    H, W = img.shape
+    corr = np.fft.irfft2(np.fft.rfft2(img) * np.conj(np.fft.rfft2(t, s=(H, W))), s=(H, W))
+    num = corr[:H - h + 1, :W - w + 1]
+
+    def box_sum(a):
+        c = np.zeros((H + 1, W + 1))
+        c[1:, 1:] = a.cumsum(0).cumsum(1)
+        return c[h:, w:] - c[:-h, w:] - c[h:, :-w] + c[:-h, :-w]
+    n = h * w
+    total = box_sum(img.astype(np.float64))
+    var = box_sum(img.astype(np.float64) ** 2) - total * total / n
+    return num / (np.sqrt(np.maximum(var, 1e-6)) * (np.sqrt((t * t).sum()) + 1e-6))
+
+
+SHIELD_SIZES = [0.40 + 0.04 * i for i in range(36)]   # HUD size vs 1920x1080: 40-180 %
+
+
+def find_shield_icon(im, whole=False):
     """Full game frame -> (score, (x0, y0, x1, y1) in its pixels, HUD size vs 1920x1080).
-    Normalized cross-correlation of the shield picture at sizes 45-135 %, on the bottom
-    centre of a half-size frame"""
+    The shield picture at sizes 40-180 %, on a half-size frame: the bottom centre where the
+    game draws it, or (whole=True) the whole frame, for any HUD layout"""
     import numpy as np
     from PIL import Image
 
     def gray(i):
         return np.asarray(i.convert("L"), dtype=np.float32)
     W, H = im.size
-    rx0, ry0, rx1, ry1 = int(W * .40), int(H * .84), int(W * .85), H
+    rx0, ry0, rx1, ry1 = (0, 0, W, H) if whole else (int(W * .40), int(H * .84), int(W * .85), H)
     k = 540 / H
     reg = gray(im.crop((rx0, ry0, rx1, ry1)).resize((max(1, int((rx1 - rx0) * k)), max(1, int((ry1 - ry0) * k)))))
     tpl_img = Image.open(SHIELD_TPL)
     best = (-1.0, None, None)
-    for s in [0.45 + 0.04 * i for i in range(23)]:
+    for s in SHIELD_SIZES:
         size = int(round((SHIELD_REF[2] - SHIELD_REF[0]) * s / 2))
-        if size < 8 or size >= reg.shape[0]:
+        if size < 8 or size >= min(reg.shape):
             continue
         t = gray(tpl_img.resize((size, size), Image.LANCZOS))
-        t = t - t.mean()
-        win = np.lib.stride_tricks.sliding_window_view(reg, (size, size))
-        mean = win.mean(axis=(2, 3))
-        num = np.einsum("ijkl,kl->ij", win, t)
-        var = (win * win).sum(axis=(2, 3)) - size * size * mean * mean
-        m = num / (np.sqrt(np.maximum(var, 1e-6)) * (np.sqrt((t * t).sum()) + 1e-6))
+        m = _ncc(reg, t - t.mean())
         iy, ix = np.unravel_index(np.argmax(m), m.shape)
         if m[iy, ix] > best[0]:
             x0, y0 = rx0 + ix / k, ry0 + iy / k
@@ -1455,12 +1473,7 @@ def find_shield_icon(im):
         if size >= min(full.shape):
             continue
         t = gray(tpl_img.resize((size, size), Image.LANCZOS))
-        t = t - t.mean()
-        win = np.lib.stride_tricks.sliding_window_view(full, (size, size))
-        mean = win.mean(axis=(2, 3))
-        num = np.einsum("ijkl,kl->ij", win, t)
-        var = (win * win).sum(axis=(2, 3)) - size * size * mean * mean
-        m = num / (np.sqrt(np.maximum(var, 1e-6)) * (np.sqrt((t * t).sum()) + 1e-6))
+        m = _ncc(full, t - t.mean())
         iy, ix = np.unravel_index(np.argmax(m), m.shape)
         if m[iy, ix] > score:
             score = float(m[iy, ix])
@@ -1470,8 +1483,11 @@ def find_shield_icon(im):
 
 
 def locate_hud(im):
-    """Full game frame -> {"shield", "minimap" (1920x1080 units), "score", "hud"} or None"""
+    """Full game frame -> {"shield", "minimap" (1920x1080 units), "score", "hud"} or None.
+    The usual spot first; not there -> the whole frame"""
     score, box, f = find_shield_icon(im)
+    if box is None or score < HUD_MIN_SCORE:
+        score, box, f = find_shield_icon(im, whole=True)
     if box is None or score < HUD_MIN_SCORE:
         return None
     W, H = im.size
@@ -1508,18 +1524,27 @@ def hud_box(name, hwnd):
     return default
 
 
+def search_hud(hwnd):
+    """Look for the shield in the game window now and keep it for this window size.
+    -> the found boxes, or None (minimized, HUD hidden, no shield on screen)"""
+    if not hwnd or ctypes.windll.user32.IsIconic(hwnd):
+        return None
+    w, h = _client_size(hwnd)
+    frame = capture_window(hwnd)
+    found = locate_hud(frame) if frame is not None else None
+    if not found or frame.size != (w, h):
+        return None
+    HUD[f"{w}x{h}"] = found
+    with open(HUD_FILE, "w") as f:
+        __import__("json").dump(HUD, f, indent=1)
+    return found
+
+
 def _search_hud(hwnd, w, h):
     try:
-        if ctypes.windll.user32.IsIconic(hwnd):
-            return
-        frame = capture_window(hwnd)
-        found = locate_hud(frame) if frame is not None else None
-        if found and frame.size == (w, h):
-            HUD[f"{w}x{h}"] = found
-            with open(HUD_FILE, "w") as f:
-                __import__("json").dump(HUD, f, indent=1)
-            if HUD_NOTE[0]:
-                HUD_NOTE[0](f"HUD found for {w}x{h}: interface {found['hud']:.0%}, shield match {found['score']:.2f}")
+        found = search_hud(hwnd)
+        if found and HUD_NOTE[0]:
+            HUD_NOTE[0](f"HUD found for {w}x{h}: interface {found['hud']:.0%}, shield match {found['score']:.2f}")
     except Exception:
         pass
     finally:
@@ -1943,7 +1968,8 @@ def run_ui():
     persist(iface_var, "adapter")
     iface_box = ttk.Combobox(ctrl, textvariable=iface_var, state="readonly", width=30)
     iface_box.pack(side="left", fill="x", expand=True)
-    start_btn = button(ctrl, "Start listening", lambda: toggle_listen(), accent=True)
+    start_btn = button(ctrl, "Stop", lambda: toggle_pause())
+    start_btn.configure(bg="#da3633", activebackground="#f85149", font=(font, 10, "bold"))
     start_btn.pack(side="left", padx=(8, 0))
 
     def check(parent, text, var, bg=BG, command=None):
@@ -1957,14 +1983,36 @@ def run_ui():
     restart_btn = button(ctrl2, "Restart", lambda: restart_app())
     restart_btn.configure(bg="#da3633", activebackground="#f85149", font=(font, 10, "bold"))   # red, like Stop
     restart_btn.pack(side="left")
+    recalc_btn = button(ctrl2, "Recalculate shield", lambda: recalc_shield())
+    recalc_btn.pack(side="left", padx=(6, 0))
+
+    def recalc_shield():
+        """Game to the front, then look for the shield again (whole screen if needed). The
+        overlay says RECALCULATING until it's done"""
+        if ui.get("recalc"):
+            return
+        if not find_game_window():
+            write("Recalculate: RF4 isn't running", "err")
+            return
+        ui["recalc"] = True
+        recalc_btn.configure(text="Recalculating…")
+        write("Recalculating the shield position…", "cast")
+        focus_game()
+
+        def work():
+            time.sleep(1.5)                       # game restored and drawn
+            try:
+                found = search_hud(find_game_window())
+            except Exception:
+                found = None
+            events.put(("recalc_done", {"found": found}, True))
+        threading.Thread(target=work, daemon=True).start()
+
     mute_var = tk.BooleanVar(value=True)          # muted unless it was unmuted last time
     persist(mute_var, "mute")
     alarm.muted = mute_var.get()
     check(ctrl2, "Mute (F11)", mute_var,
           command=lambda: setattr(alarm, "muted", mute_var.get()) or alarm.stop()).pack(side="right")
-    popup_var = tk.BooleanVar(value=True)         # bite: the game window comes to the front
-    persist(popup_var, "popup")
-    check(ctrl2, "pop up on fish", popup_var).pack(side="right", padx=(0, 10))
 
     # lakes.json = each water's fish (russianfishing4.wiki.gg), to name the game's fish
     try:
@@ -2230,6 +2278,11 @@ def run_ui():
             sub = f"{name}  ·  {timer}" if st == IN_WATER else name
         if now - ui["fish_left_t"] < 3.0:           # the server said the fish left (14/15)
             fish, colour = "GOT AWAY", "#d2a8ff"
+        note = ui.get("recalc_note")
+        if ui.get("recalc"):
+            fish, colour, sub = "RECALCULATING…", ACCENT, "finding the shield - wait"
+        elif note and now < note[2]:                # the result, for a few s
+            fish, colour, sub = note[0], note[1], ""
         ov_state.configure(text=fish, fg=colour, font=(font, 18 if len(fish) <= 16 else 13, "bold"))
         ov_sub.configure(text=sub)
         # data health: only shown when something's wrong (quiet / my side lost)
@@ -2314,7 +2367,7 @@ def run_ui():
                 pass
             sniffer["obj"] = None
 
-    # second capture, on from Start listening: all TCP but web, so it sees the game's login
+    # second capture, on from the start: all TCP but web, so it sees the game's login
     # (the first packet of a new connection, before the capture above can find the server)
     game_data = {"sniffer": None}
     decoder = GameDecoder(lambda kind, **d: events.put((kind, d, True)))
@@ -2342,15 +2395,6 @@ def run_ui():
             game_data["sniffer"] = s
         except Exception as e:
             write(f"Game data capture failed: {e}", "err")
-
-    def stop_game_data():
-        s, game_data["sniffer"] = game_data["sniffer"], None
-        if s:
-            try:
-                s.stop()
-            except Exception:
-                pass
-        ui["game_live"] = False
 
     def game_data_hint():
         """The game was already running when the app started, so its data can't be read:
@@ -2417,22 +2461,21 @@ def run_ui():
         write(f"Found RF4 server {ip}:{port} - listening")
         root.after(5000, game_data_hint)
 
-    def toggle_listen():
-        if listen["want"]:
+    def toggle_pause():
+        """Stop: no alarm, no pop-up, no shield watch until Start. Listening goes on underneath:
+        the fish data can only be read from the game's login, so it must never be dropped"""
+        ui["paused"] = not ui.get("paused")
+        if ui["paused"]:
             alarm.stop()
             shield.disarm()
-            listen["want"], listen["endpoint"] = False, None
-            stop_sniffer()
-            stop_game_data()
-            if log_state["session"]:
-                log_state["session"].close()
-                log_state["session"] = None
-            start_btn.configure(text="Start listening", bg="#238636", activebackground="#2ea043")
-            conn.configure(text="● Stopped", fg=MUTED)
-            write("Stopped listening")
-            return
+            start_btn.configure(text="Start", bg="#238636", activebackground="#2ea043")
+            write("Stopped - no alarm or pop-up until Start", "err")
+        else:
+            start_btn.configure(text="Stop", bg="#da3633", activebackground="#f85149")
+            write("Started", "cast")
+
+    def start_listening():
         listen["want"] = True
-        start_btn.configure(text="Stop", bg="#da3633", activebackground="#f85149")
         try:
             log_state["session"] = SessionLog(base_dir)
             write("Logging to logs\\sessions\\" + os.path.basename(log_state["session"].dir))
@@ -2476,11 +2519,12 @@ def run_ui():
             ui["bite_name"] = species.name_for(d["size"], lakes.get(lake_now["name"]))
         what = ui["bite_name"] or f"new fish, code {d['size']}B"
         write(f"FISH! {what} ({d['size']}B, {d['wait']:.1f} s after cast)", "bite", d["t"])
+        ui["strike_t"] = None
+        if ui.get("paused"):                          # Stop pressed: logged, nothing else
+            return
         alarm.start()
         flash_taskbar(root.winfo_id())
-        ui["strike_t"] = None
-        if popup_var.get():
-            focus_game()                              # the game up, so you can hook it yourself
+        focus_game()                                  # the game up, so you can hook it yourself
         ui["shield_look"] = None
         shield.arm()
 
@@ -2583,12 +2627,22 @@ def run_ui():
                         write(f"Shield {d['look']} ({d['top']} {d['top_share']:.0%}, avg {d['avg']}) "
                               f"{since:.1f} s after the fish came", "muted", d["t"])
                 elif kind == "shield_gone":
-                    if ui["state"] == BITE and not ui["strike_t"]:
+                    if ui["state"] == BITE and not ui["strike_t"] and not ui.get("paused"):
                         ui["strike_t"] = d["t"]
                         alarm.strike()
                         since = d["t"] - ui["bite_t"] if ui["bite_t"] else 0
                         write(f"BITE NOW - shield gone {since:.1f} s after the fish came", "bite", d["t"])
                         record("shield_gone", d["t"])
+                elif kind == "recalc_done":
+                    ui["recalc"] = False
+                    recalc_btn.configure(text="Recalculate shield")
+                    f = d["found"]
+                    if f:
+                        write(f"Shield found: interface {f['hud']:.0%}, match {f['score']:.2f}", "hook")
+                        ui["recalc_note"] = ("SHIELD FOUND", "#3fb950", time.time() + 3)
+                    else:
+                        write("Shield not found - is the game's HUD showing?", "err")
+                        ui["recalc_note"] = ("SHIELD NOT FOUND", "#ff6b6b", time.time() + 3)
                 elif kind == "catch_retry":
                     root.after(150, lambda d=d: take_catch_shot(d["info"], d["attempt"]))
                 elif kind == "species":
@@ -2671,6 +2725,10 @@ def run_ui():
                 w.configure(bg=bg)
         elif st == FIGHT:
             sub_lbl.configure(text=f"Fish on · {elapsed:.0f} s")
+        if ui.get("paused"):
+            sub_lbl.configure(text="STOPPED - no alarm or pop-up · press Start")
+        if ui.get("recalc"):
+            sub_lbl.configure(text="Recalculating the shield position - wait")
         sync_overlay()
         mirror_overlay()
         if time.time() < ui["marked_until"]:          # visible confirmation of an F5 press
@@ -2702,7 +2760,7 @@ def run_ui():
         on_close()
 
     root.protocol("WM_DELETE_WINDOW", on_close)
-    write("Ready. Press Start listening, then cast.")
+    write("Ready. Cast to arm the alarm.")
     write("Hotkeys (work in-game): F5 STRIKE NOW mark · F7 fish left · F8 float dipped · F10 overlay · F11 mute")
     global_hotkey(MARK_HOTKEY, hotkey_handler("mark_dip", "F8"))
     global_hotkey(LEFT_HOTKEY, hotkey_handler("mark_fish_left", "F7"))
@@ -2758,7 +2816,7 @@ def run_ui():
 
     def startup():
         threading.Thread(target=update_check, daemon=True).start()
-        toggle_listen()          # start listening right away (the full window stays; F10 = overlay)
+        start_listening()        # listening runs the whole time (Stop only pauses the alarm)
         # on top when opened: Windows may start it behind the game (Restart, slow start)
         focus_window(ctypes.windll.user32.GetParent(root.winfo_id()))
     root.after(400, startup)
