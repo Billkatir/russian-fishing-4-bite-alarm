@@ -405,7 +405,8 @@ class FishingTracker:
 # the server answers a 36 B greeting, then every data frame's payload ([u32 len][u8 type][u64 id])
 # is RC4 with the token as key, one unbroken keystream per direction. So it only works when the
 # capture saw the connection open: start the app before the game. A missed packet breaks the
-# keystream for good (until the next login) - then the app stops and asks for a restart.
+# keystream - the decoder then finds its place again after the hole (_resync); only if that
+# fails does the app stop and ask for a restart.
 # --------------------------------------------------------------------------
 
 class RC4:
@@ -425,6 +426,15 @@ class RC4:
             out[k] = c ^ s[(s[i] + s[j]) & 255]
         self.i, self.j = i, j
         return bytes(out)
+
+    def copy(self):
+        c = RC4.__new__(RC4)
+        c.s, c.i, c.j = list(self.s), self.i, self.j
+        return c
+
+    def keystream(self, n):
+        """The next n keystream bytes (advances the state, like encrypting n zero bytes)"""
+        return self.crypt(bytes(n))
 
 
 FISH_GRADES = {1: "small", 2: "medium", 3: "big", 4: "TROPHY"}
@@ -524,7 +534,7 @@ class GameDecoder:
     The game's side is plain up to its <hermes> frame, then RC4 with the same token."""
 
     GREETING = 36
-    GAP_TIMEOUT = 3.0          # a missing segment not filled this long: keystream lost
+    GAP_TIMEOUT = 1.0          # a missing segment not filled this long: caught up past it (_resync)
 
     def __init__(self, emit):
         self.emit = emit
@@ -585,7 +595,11 @@ class GameDecoder:
             c["pending"][seq] = data
             c["gap_t"] = c["gap_t"] or t
             if t - c["gap_t"] > self.GAP_TIMEOUT or len(c["pending"]) > 200:
-                self._lost(c, "a packet was missed")
+                if self._resync(c):
+                    self.emit("log", text="Game data: a packet was missed - caught up again")
+                    self._frames(c, t)
+                else:
+                    self._lost(c, "a packet was missed")
             return
         c["buf"] += data
         c["next"] = (seq + len(data)) & M
@@ -595,6 +609,55 @@ class GameDecoder:
             c["next"] = (c["next"] + len(d)) & M
         c["gap_t"] = None if not c["pending"] else c["gap_t"]
         self._frames(c, t)
+
+    MAX_GAP = 256_000           # bytes: a bigger hole isn't worth searching
+
+    def _resync(self, c):
+        """A packet never reached the capture (the game got it, so the stream went on). Frame
+        lengths are plain and only payloads are RC4, so: find the first whole frame after the
+        hole, then the keystream position that makes its payload decrypt to a message header
+        (01 xx ff ff ff - a random fit is ~1 in 4 billion). The messages in the hole are lost,
+        everything after it is read again. False if it can't be found."""
+        M = 0xFFFFFFFF
+        if c["skip"] or c["plain"] or not c["pending"]:
+            return False
+        start = min(c["pending"], key=lambda q: (q - c["next"]) & M)
+        hole = (start - c["next"]) & M
+        after, q = bytearray(), start            # the data after the hole, as far as it runs on
+        while q in c["pending"]:
+            d = c["pending"].pop(q)
+            after += d
+            q = (q + len(d)) & M
+        if hole > self.MAX_GAP:
+            return False
+
+        def length_at(i):                         # frame length field at after[i], or None
+            return struct.unpack_from("<I", after, i)[0] if i + 4 <= len(after) else None
+
+        most = len(c["buf"]) + hole                 # encrypted bytes that can be in the hole
+        span = min(len(after), 64_000)
+        ks_all = c["rc4"].copy().keystream(most + span + 9)
+        for i in range(span - 13):
+            ln = length_at(i)
+            if not (9 < ln < 5_000_000 and after[i + 4] == 0):   # a data frame with a payload
+                continue
+            nxt = length_at(i + 4 + ln)             # the next frame must line up too, if it's here
+            if nxt is not None and nxt >= 5_000_000:
+                continue
+            enc = after[i + 13:i + 22]
+            ks = ks_all[:most + i + 9]
+            for d in range(most + i + 1):
+                k = ks[d:d + 9]
+                if (enc[0] ^ k[0]) == 1 and (enc[1] ^ k[1]) != 0 and all(
+                        enc[j] ^ k[j] == 0xFF for j in (2, 3, 4)):
+                    rc4 = c["rc4"].copy()
+                    rc4.keystream(d)
+                    c["rc4"] = rc4
+                    c["buf"] = bytearray(after[i:])
+                    c["next"] = q
+                    c["gap_t"] = None if not c["pending"] else c["gap_t"]
+                    return True
+        return False
 
     def _frames(self, c, t):
         buf = c["buf"]
