@@ -19,3 +19,6 @@ dist/
 _build_info.py
 species_table.json
 learned_rods.json
+
+# the built app (published as a release, not in the code)
+*.exe
