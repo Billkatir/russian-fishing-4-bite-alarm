@@ -535,10 +535,15 @@ class GameDecoder:
 
     GREETING = 36
     GAP_TIMEOUT = 1.0          # a missing segment not filled this long: caught up past it (_resync)
+    SAVE_EVERY = 3.0           # s between saves of the last login's key + stream position
 
-    def __init__(self, emit):
+    def __init__(self, emit, save_path=None):
         self.emit = emit
         self.conns = {}        # (src, sport, dst, dport) -> stream state, one per direction
+        self.save_path = save_path   # the last login only: picked up again if the app restarts
+        self.saved_t = 0.0
+        self.token = None
+        self.saved_sides = {}  # key -> last good saved state of that side (kept if it's lost)
 
     @staticmethod
     def _stream(token, from_server, skip, shared):
@@ -571,6 +576,7 @@ class GameDecoder:
                 shared = {"calls": {}}                  # call_id -> name of my request
                 me = self._stream(token, False, 0, shared)
                 self.conns = {srv: self._stream(token, True, self.GREETING, shared), key: me}
+                self.token, self.saved_t, self.saved_sides = token, 0.0, {}
                 self.emit("live", on=True)
                 me["next"] = (tcp.seq + 6 + n) & 0xFFFFFFFF
                 if data[6 + n:]:                        # frames right behind the login
@@ -595,49 +601,136 @@ class GameDecoder:
             c["pending"][seq] = data
             c["gap_t"] = c["gap_t"] or t
             if t - c["gap_t"] > self.GAP_TIMEOUT or len(c["pending"]) > 200:
-                if self._resync(c):
-                    self.emit("log", text="Game data: a packet was missed - caught up again")
-                    self._frames(c, t)
-                else:
-                    self._lost(c, "a packet was missed")
+                self._catch_up(c, t)
             return
         c["buf"] += data
         c["next"] = (seq + len(data)) & M
-        while c["next"] in c["pending"]:
-            d = c["pending"].pop(c["next"])
-            c["buf"] += d
-            c["next"] = (c["next"] + len(d)) & M
-        c["gap_t"] = None if not c["pending"] else c["gap_t"]
+        self._take_pending(c)
         self._frames(c, t)
+        if c["from_server"] and not c["dead"] and time.time() - self.saved_t > self.SAVE_EVERY:
+            self.save()
 
-    MAX_GAP = 256_000           # bytes: a bigger hole isn't worth searching
+    MAX_GAP = 8_000_000         # bytes: a bigger hole isn't worth searching
+    GIVE_UP = 120.0             # s of trying before the app says the data is lost (it goes on trying)
+
+    def _take_pending(self, c):
+        """Held-back packets that now line up go on the stream. A resend can be cut differently
+        from the first send, so a held packet may start before `next` (partly or fully read
+        already): its new part goes on, the rest is dropped. Left behind, a stale one looked
+        like a gap that never filled - and the data got thrown away as "lost" minutes later"""
+        M = 0xFFFFFFFF
+        moved = True
+        while moved and c["pending"]:
+            moved = False
+            for seq in list(c["pending"]):
+                back = (c["next"] - seq) & M          # how far it starts before `next`
+                if back < 0x80000000:                 # at or behind `next`: no gap before it
+                    d = c["pending"].pop(seq)
+                    if back < len(d):
+                        c["buf"] += d[back:]
+                        c["next"] = (c["next"] + len(d) - back) & M
+                    moved = True
+        if not c["pending"]:                           # no gap (any more)
+            c["gap_t"] = c["tries"] = c["ks"] = None
+
+    WINDOW = 64_000             # bytes after the gap searched per try (_resync's span)
+
+    def _catch_up(self, c, t):
+        """A gap in the stream: try to find our place after it again - with every packet that
+        comes in. Never stops on its own: after GIVE_UP s the app says the data is gone (alarm
+        off, restart pop-up) but goes on trying, and the data comes back by itself the moment
+        it lines up. Only a gap too big to search (MAX_GAP, ~20 h of game traffic) is the end"""
+        M = 0xFFFFFFFF
+        self._take_pending(c)                          # stale held packets aren't a gap
+        if not c["pending"]:
+            self._frames(c, t)
+            return
+        # what's after the gap didn't line up: let the oldest go, so newer data gets searched
+        while sum(map(len, c["pending"].values())) > self.WINDOW and len(c["pending"]) > 1:
+            del c["pending"][min(c["pending"], key=lambda q: (q - c["next"]) & M)]
+        size = sum(map(len, c["pending"].values()))
+        tries = c.get("tries") or {"n": 0}
+        c["tries"] = tries
+        tries["n"] += 1
+        gap_t = c["gap_t"]
+        hole = self._resync(c)                         # (clears gap_t when it works)
+        if hole is True:
+            self.emit("log", text=f"Game data: a packet was missed - caught up again"
+                                  + (f" (try {tries['n']}, {t - gap_t:.0f} s)" if tries["n"] > 1 else ""))
+            if tries.get("told"):                      # it had said "lost": it's back
+                self._back(c)
+            c["tries"] = c["ks"] = None
+            self._frames(c, t)
+            return
+        tries["hole"] = hole
+        why = f"a packet was missed - {tries['n']} tries over {t - c['gap_t']:.0f} s, gap {hole} B, {size} B after it"
+        if tries["n"] == 1:
+            self.emit("log", text="Game data: a packet was missed - catching up...")
+        if hole > self.MAX_GAP:
+            self._lost(c, why + " - too big to search")
+        elif not tries.get("told") and t - c["gap_t"] > self.GIVE_UP:
+            tries["told"] = True                       # say so, but keep trying
+            self._tell_lost(c, why + " - still trying")
+
+    def _next_fits(self, c, after, i, ln, d):
+        """A header found at keystream d for the frame at after[i]: the frame behind it must
+        decrypt to a header too (one header alone can fit by chance in a big search). Not
+        here yet = not sure yet: the next try has more data"""
+        j = i + 4 + ln
+        if j + 18 > len(after):
+            return False
+        ln2 = struct.unpack_from("<I", after, j)[0]
+        if not (9 < ln2 < 5_000_000 and after[j + 4] == 0):
+            return False
+        k = self._keystream(c, d + ln - 9 + 5)[d + ln - 9:]
+        enc = after[j + 13:j + 18]
+        return (enc[0] ^ k[0]) == 1 and (enc[1] ^ k[1]) != 0 and all(enc[x] ^ k[x] == 0xFF for x in (2, 3, 4))
+
+    def _keystream(self, c, n):
+        """The next n keystream bytes from where the stream is now, kept between tries"""
+        ks = c.get("ks")
+        if not ks:
+            ks = c["ks"] = {"rc4": c["rc4"].copy(), "bytes": b""}
+        if len(ks["bytes"]) < n:
+            ks["bytes"] += ks["rc4"].keystream(n - len(ks["bytes"]))
+        return ks["bytes"]
 
     def _resync(self, c):
         """A packet never reached the capture (the game got it, so the stream went on). Frame
         lengths are plain and only payloads are RC4, so: find the first whole frame after the
         hole, then the keystream position that makes its payload decrypt to a message header
         (01 xx ff ff ff - a random fit is ~1 in 4 billion). The messages in the hole are lost,
-        everything after it is read again. False if it can't be found."""
+        everything after it is read again. True if found, else the hole's size - the packets
+        are kept for the next try."""
         M = 0xFFFFFFFF
         if c["skip"] or c["plain"] or not c["pending"]:
-            return False
-        start = min(c["pending"], key=lambda q: (q - c["next"]) & M)
+            return 0
+        pend = sorted(c["pending"].items(), key=lambda kv: (kv[0] - c["next"]) & M)
+        start = pend[0][0]
         hole = (start - c["next"]) & M
         after, q = bytearray(), start            # the data after the hole, as far as it runs on
-        while q in c["pending"]:
-            d = c["pending"].pop(q)
-            after += d
-            q = (q + len(d)) & M
+        for seq, d in pend:                      # resends can overlap: take only what's new
+            off = (seq - q) & M
+            if off >= 0x80000000:
+                back = (q - seq) & M
+                if back < len(d):
+                    after += d[back:]
+                    q = (q + len(d) - back) & M
+            elif off == 0:
+                after += d
+                q = (q + len(d)) & M
+            else:
+                break                            # another hole: the rest waits
         if hole > self.MAX_GAP:
-            return False
+            return hole
 
         def length_at(i):                         # frame length field at after[i], or None
             return struct.unpack_from("<I", after, i)[0] if i + 4 <= len(after) else None
 
         most = len(c["buf"]) + hole                 # encrypted bytes that can be in the hole
         span = min(len(after), 64_000)
-        ks_all = c["rc4"].copy().keystream(most + span + 9)
-        for i in range(span - 13):
+        ks_all = self._keystream(c, most + span + 9)
+        for i in range(span - 21):                   # a whole 9 B header must be here to test
             ln = length_at(i)
             if not (9 < ln < 5_000_000 and after[i + 4] == 0):   # a data frame with a payload
                 continue
@@ -646,18 +739,22 @@ class GameDecoder:
                 continue
             enc = after[i + 13:i + 22]
             ks = ks_all[:most + i + 9]
-            for d in range(most + i + 1):
-                k = ks[d:d + 9]
-                if (enc[0] ^ k[0]) == 1 and (enc[1] ^ k[1]) != 0 and all(
-                        enc[j] ^ k[j] == 0xFF for j in (2, 3, 4)):
+            ff = bytes(e ^ 0xFF for e in enc[2:5])   # keystream bytes that make ff ff ff there
+            p = ks.find(ff, 2)
+            while 0 <= p - 2 <= most + i:
+                d, p = p - 2, ks.find(ff, p + 1)
+                if (enc[0] ^ ks[d]) == 1 and (enc[1] ^ ks[d + 1]) != 0 and self._next_fits(c, after, i, ln, d):
                     rc4 = c["rc4"].copy()
                     rc4.keystream(d)
                     c["rc4"] = rc4
                     c["buf"] = bytearray(after[i:])
                     c["next"] = q
+                    for seq in list(c["pending"]):       # drop what went into `after`
+                        if 0 < (q - seq) & M < 0x80000000:
+                            del c["pending"][seq]
                     c["gap_t"] = None if not c["pending"] else c["gap_t"]
                     return True
-        return False
+        return hole
 
     def _frames(self, c, t):
         buf = c["buf"]
@@ -689,6 +786,60 @@ class GameDecoder:
                 return self._lost(c, "message didn't decrypt")
             self._message(c, plain, t)
 
+    def save(self):
+        """The last login's token and where each side's keystream / TCP stream is, so a restarted
+        app can read on from here (the game still on the same connection). Written aside, then
+        swapped in: a crash mid-write never leaves half a file"""
+        if not self.save_path or not self.token:
+            return
+        self.saved_t = time.time()
+        for key, c in self.conns.items():             # a lost side keeps its last good state:
+            if c["dead"] or c["next"] is None or c.get("restored") or c["pending"]:   # the next
+                continue                               # restart can try it again
+            self.saved_sides[key] = {"key": list(key), "from_server": c["from_server"], "next": c["next"],
+                                     "skip": c["skip"], "plain": bool(c["plain"]), "buf": bytes(c["buf"]).hex(),
+                                     "s": bytes(c["rc4"].s).hex(), "i": c["rc4"].i, "j": c["rc4"].j}
+        sides = list(self.saved_sides.values())
+        if not any(d["from_server"] for d in sides):
+            return
+        try:
+            import json
+            with open(self.save_path + ".tmp", "w") as f:
+                json.dump({"t": self.saved_t, "token": self.token.hex(), "sides": sides}, f)
+            os.replace(self.save_path + ".tmp", self.save_path)
+        except OSError:
+            pass
+
+    def saved_server(self):
+        """(ip, port) of the server in the saved login, or None"""
+        try:
+            import json
+            with open(self.save_path) as f:
+                d = json.load(f)
+            srv = next(x["key"] for x in d["sides"] if x["from_server"])
+            return srv[0], srv[1]
+        except Exception:
+            return None
+
+    def restore(self):
+        """App started with the game already running: take up the saved login's streams again.
+        Packets sent while the app was closed are a hole that _resync finds its way past; the
+        first message that decrypts says it worked ("live" on), else "restore" ok=False"""
+        import json
+        with open(self.save_path) as f:
+            d = json.load(f)
+        token, shared, conns = bytes.fromhex(d["token"]), {"calls": {}}, {}
+        for x in d["sides"]:
+            c = self._stream(token, x["from_server"], x["skip"], shared)
+            rc4 = RC4.__new__(RC4)
+            rc4.s, rc4.i, rc4.j = list(bytes.fromhex(x["s"])), x["i"], x["j"]
+            c.update(rc4=rc4, next=x["next"], plain=x["plain"], buf=bytearray.fromhex(x["buf"]),
+                     restored=True)
+            conns[tuple(x["key"])] = c
+        self.token = token
+        self.saved_sides = {tuple(x["key"]): x for x in d["sides"]}
+        self.conns = conns
+
     def _message(self, c, plain, t):
         marker, call_id = struct.unpack_from("<iI", plain, 1)
         calls, srv = c["shared"]["calls"], c["from_server"]
@@ -704,18 +855,42 @@ class GameDecoder:
             name = calls.pop(call_id, "?") if srv else "?"
             if marker != -2:                           # other answers (errors?): keep the marker visible
                 name = f"{name} [marker {marker}]"
+        if c.pop("restored", False) and srv:           # the saved login still fits
+            self.emit("log", text="Game data: picked up the last login again - no restart needed")
+            self.emit("live", on=True, restored=True)
         self.emit("msg", t=t, from_server=srv, marker=marker, call_id=call_id, main=main, sub=sub,
                   name=name, plain=plain)
         if srv and (main, sub) == (14, 14):            # bite
             for f in fish_objects(plain):
                 self.emit("fish", t=t, **f)
 
+    def _back(self, c):
+        """Caught up after the app had said the data was lost"""
+        if c.get("restored") and c["from_server"]:
+            return                                     # its first message says "live" (restored)
+        if c["from_server"]:
+            self.emit("log", text="Game data: back again - no restart needed")
+            self.emit("live", on=True)
+        else:
+            self.emit("log", text="Game data: my side back again")
+            self.emit("my_side", on=True)
+
     def _lost(self, c, why):
         c["dead"] = True
         c["buf"].clear()
         c["pending"].clear()
-        if not c["from_server"]:                       # only the message log needs the game's side
-            self.emit("log", text=f"Game data: my side lost ({why}) - server messages still read")
+        self._tell_lost(c, why)
+
+    def _tell_lost(self, c, why):
+        if c.get("restored") and c["from_server"]:     # the saved login didn't fit (too much missed)
+            self.emit("log", text=f"Game data: the last login can't be picked up again ({why})")
+            self.emit("restore", ok=False)
+            return
+        if c.get("restored"):
+            why = f"the last login can't be picked up again ({why})"
+        if not c["from_server"]:                       # fish still read, but casts / line in aren't seen
+            self.emit("log", text=f"Game data: my side lost ({why}) - fish still read, but casts / "
+                                  "line in water are not seen. Restart the game to get them back")
             self.emit("my_side", on=False)
             return
         self.emit("log", text=f"Game data lost ({why}). Alarm app must be running before RF4 starts")
@@ -2076,7 +2251,8 @@ def run_ui():
     # second capture, on from the start: all TCP but web, so it sees the game's login
     # (the first packet of a new connection, before the capture above can find the server)
     game_data = {"sniffer": None}
-    decoder = GameDecoder(lambda kind, **d: events.put((kind, d, True)))
+    decoder = GameDecoder(lambda kind, **d: events.put((kind, d, True)),
+                          save_path=os.path.join(DATA_DIR, "last_login.json"))
 
     def decode(pkt):
         try:
@@ -2103,12 +2279,29 @@ def run_ui():
             write(f"Game data capture failed: {e}", "err")
 
     GAME_DATA_GRACE = 4.0                         # s after the game connects for its login to be seen
+    RESTORE_WAIT = 150.0                          # s to pick up the saved login (the decoder tries 120 s)
+
+    def try_saved_login(ep):
+        """The game was already running when the app started: if it's still on the connection
+        of the last login seen (app restarted, PC woke up), read on with that login's key.
+        A game restart since then = a new login, so this only waits until it's clear"""
+        if decoder.saved_server() != tuple(ep):
+            return
+        try:
+            decoder.restore()
+        except Exception as e:
+            write(f"Could not load the last login: {e}", "err")
+            return
+        ui["restore_until"] = time.time() + RESTORE_WAIT
+        write("RF4 was already running - trying the last login's key before asking for a restart")
 
     def no_game_data():
         """Why there's no fish data ("" = fine, or the game isn't connected yet). The app never
         guesses without it: the overlay says this, and bites get no alarm"""
         if not listen["endpoint"] or ui.get("game_live"):
             return ""
+        if time.time() < ui.get("restore_until", 0):
+            return ""                             # still trying the saved login
         if ui.get("data_lost"):
             return "lost mid-game · Alarm app must be running before RF4 starts"
         if not listen.get("was_running") and time.time() - listen.get("found_t", 0) < GAME_DATA_GRACE:
@@ -2173,8 +2366,10 @@ def run_ui():
             ep = None
             write(f"Could not look up RF4's connection: {e}", "err")
         if not listen.get("looked"):              # first look: RF4 already connected = its login
-            listen["looked"] = True               # is gone, no fish data this game (no waiting)
+            listen["looked"] = True               # is gone - unless the saved one still fits
             listen["was_running"] = bool(ep)
+            if ep:
+                try_saved_login(ep)
         elif ep != listen["endpoint"]:            # RF4 closed / restarted with the app open: this
             listen["was_running"] = False         # login is seen, so wait for it as normal
             ui["data_lost"] = False
@@ -2276,6 +2471,8 @@ def run_ui():
                         alarm.stop()
                         shield.disarm()
                         game_data_hint()
+                elif kind == "restore":               # the saved login didn't fit: restart pop-up
+                    ui.pop("restore_until", None)
                 elif kind == "my_side":
                     ui["my_side"] = d["on"]
                 elif kind == "map":

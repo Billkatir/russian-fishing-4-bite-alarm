@@ -11,6 +11,8 @@ fish_keys.json
 overlay_pos.json
 esp_port.txt
 go2_value.txt
+last_login.json
+last_login.json.tmp
 
 # build output
 __pycache__/
